@@ -3,3 +3,7 @@
 .venv
 __pycache__
 channels.json
+.tools
+.pytest_cache
+data
+tests

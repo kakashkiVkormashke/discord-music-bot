@@ -1,15 +1,19 @@
 import asyncio
+import contextlib
 import json
 import logging
 import os
-import re
+import shlex
 import shutil
+import signal
+import sys
+import tempfile
+import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlparse
 
 import discord
-import yt_dlp
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -17,8 +21,13 @@ DEFAULT_CHANNEL_ID = int(os.getenv('TEXT_CHANNEL_ID', '1429229290540503061'))
 CHANNEL_CONFIG_PATH = Path(os.getenv('CHANNEL_CONFIG_PATH', 'channels.json'))
 CHANNEL_NAME_SUFFIX = os.getenv('CHANNEL_NAME_SUFFIX', '_ms').strip().lower() or '_ms'
 PLAYLIST_BATCH_SIZE = max(1, min(int(os.getenv('PLAYLIST_BATCH_SIZE', '25')), 50))
-PLAYLIST_MAX_ITEMS = max(PLAYLIST_BATCH_SIZE, int(os.getenv('PLAYLIST_MAX_ITEMS', '300')))
+PLAYLIST_MAX_ITEMS = max(PLAYLIST_BATCH_SIZE, min(int(os.getenv('PLAYLIST_MAX_ITEMS', '300')), 1000))
+EXTRACT_TIMEOUT = max(5, float(os.getenv('EXTRACT_TIMEOUT', '45')))
+AUDIO_STALL_TIMEOUT = max(10, float(os.getenv('AUDIO_STALL_TIMEOUT', '30')))
+VOICE_TIMEOUT = 20
+STATUS_TIMEOUT = 5
 QUEUE_MAX_SIZE = 50
+WORKER_PATH = Path(__file__).with_name('extractor.py')
 log = logging.getLogger('music')
 
 
@@ -31,395 +40,542 @@ def parse(text):
         'pause': {'пауза', 'поставь на паузу'},
         'resume': {'продолжи', 'продолжи музыку', 'сними с паузы'},
         'queue': {'очередь', 'покажи очередь'},
-        'playlist_next': {'дальше', 'еще', 'ещё', 'следующие', 'следующая пачка', 'загрузи дальше', 'докинь плейлист'},
+        'playlist_next': {'дальше', 'еще', 'следующие', 'следующая пачка', 'загрузи дальше', 'докинь плейлист'},
     }
     for action, phrases in commands.items():
         if normalized in phrases:
             return action, ''
-    query = re.sub(r'^(включи|поставь|найди)\s+', '', text, flags=re.I).strip()
-    return 'play', query
+    import re
+    return 'play', re.sub(r'^(включи|поставь|найди)\s+', '', text, flags=re.I).strip()
 
 
-def is_url(text):
-    try:
-        parsed = urlparse(text)
-    except ValueError:
-        return False
-    return parsed.scheme in {'http', 'https'} and bool(parsed.netloc)
+class MediaResolver:
+    """Bound memory/concurrency and terminate stuck extraction, including JS children."""
+
+    def __init__(self, timeout=EXTRACT_TIMEOUT, concurrency=2):
+        self.timeout = timeout
+        self.slots = asyncio.Semaphore(concurrency)
+        self.processes = set()
+
+    async def terminate(self, process):
+        try:
+            if os.name == 'posix':
+                os.killpg(process.pid, signal.SIGKILL)
+            elif process.returncode is None:
+                process.kill()
+        except ProcessLookupError:
+            pass
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(process.communicate(), 5)
+
+    async def resolve(self, query, mode='auto'):
+        process = None
+        try:
+            # Includes the wait for a free slot, so every request has a deadline.
+            async with asyncio.timeout(self.timeout):
+                async with self.slots:
+                    options = {'start_new_session': True} if os.name == 'posix' else {}
+                    process = await asyncio.create_subprocess_exec(
+                        sys.executable, str(WORKER_PATH),
+                        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.DEVNULL, **options,
+                    )
+                    self.processes.add(process)
+                    request = json.dumps({'query': query, 'mode': mode, 'limit': PLAYLIST_MAX_ITEMS}).encode()
+                    output, _ = await process.communicate(request)
+                    if process.returncode != 0:
+                        raise ValueError('Media extraction failed')
+                    result = json.loads(output)
+                    if result.get('kind') == 'error':
+                        raise MediaError(result['code'])
+                    return result
+        finally:
+            if process is not None:
+                await self.terminate(process)
+                self.processes.discard(process)
+
+    async def close(self):
+        await asyncio.gather(*(self.terminate(p) for p in list(self.processes)), return_exceptions=True)
 
 
-def ydl_options(**extra):
-    options = {
-        'quiet': True,
-        'socket_timeout': 20,
-        'retries': 2,
-        'extractor_retries': 2,
-        'js_runtimes': {'deno': {}},
-    }
-    options.update(extra)
-    return options
+class RequestQueue:
+    """Small bounded deque; playlist expansion stays before later requests."""
+
+    def __init__(self, maxsize=QUEUE_MAX_SIZE):
+        self.maxsize = maxsize
+        self.items = deque()
+        self.ready = asyncio.Event()
+
+    def qsize(self):
+        return len(self.items)
+
+    def full(self):
+        return len(self.items) >= self.maxsize
+
+    def put(self, item, front=False):
+        if self.full():
+            raise asyncio.QueueFull
+        (self.items.appendleft if front else self.items.append)(item)
+        self.ready.set()
+
+    async def get(self):
+        while not self.items:
+            self.ready.clear()
+            await self.ready.wait()
+        return self.items.popleft()
+
+    def clear(self):
+        self.items.clear()
+        self.ready.clear()
 
 
-def extract(query):
-    if is_url(query):
-        target = query
-    else:
-        target = 'ytsearch1:' + query
-    with yt_dlp.YoutubeDL(ydl_options(format='bestaudio/best', noplaylist=True)) as ydl:
-        info = ydl.extract_info(target, download=False)
-        if info and 'entries' in info:
-            info = next((entry for entry in info['entries'] if entry), None)
-        if not info or not info.get('url'):
-            raise ValueError('Ничего не найдено. Попробуй другое название или ссылку.')
-        return info
+class MediaError(Exception):
+    pass
 
 
-def entry_to_query(entry):
-    webpage_url = entry.get('webpage_url')
-    if webpage_url:
-        return webpage_url
-    url = entry.get('url')
-    if url and is_url(url):
-        return url
-    if entry.get('ie_key') == 'Youtube' and entry.get('id'):
-        return 'https://www.youtube.com/watch?v=' + entry['id']
-    if url:
-        return url
-    title = entry.get('title')
-    if title:
-        return title
-    return None
-
-
-def extract_playlist(query):
-    if not is_url(query):
-        return None
-    with yt_dlp.YoutubeDL(ydl_options(extract_flat=True, noplaylist=False, playlistend=PLAYLIST_MAX_ITEMS)) as ydl:
-        info = ydl.extract_info(query, download=False)
-    entries = [entry for entry in (info or {}).get('entries') or [] if entry]
-    if not entries:
-        return None
-    items = []
-    seen = set()
-    for entry in entries[:PLAYLIST_MAX_ITEMS]:
-        item_query = entry_to_query(entry)
-        if not item_query or item_query in seen:
-            continue
-        seen.add(item_query)
-        title = entry.get('title') or item_query
-        items.append((item_query, title))
-    if not items:
-        return None
-    title = (info or {}).get('title') or 'плейлист'
-    return {'title': title, 'items': items}
-
-
-def channel_config_candidates():
-    candidates = [CHANNEL_CONFIG_PATH]
-    if not CHANNEL_CONFIG_PATH.is_absolute():
-        candidates.append(Path('/tmp') / CHANNEL_CONFIG_PATH.name)
-    else:
-        candidates.append(Path('/tmp/channels.json'))
-    unique = []
-    for path in candidates:
-        if path not in unique:
-            unique.append(path)
-    return unique
+@dataclass
+class Request:
+    channel: object
+    voice_channel: object
+    query: str
+    label: str
+    mode: str = 'auto'
 
 
 @dataclass
 class PlaylistSession:
     title: str
-    items: list[tuple[str, str]]
+    items: list
     offset: int = 0
 
 
 @dataclass
 class GuildState:
-    queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=QUEUE_MAX_SIZE))
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    voice: discord.VoiceClient | None = None
+    queue: RequestQueue = field(default_factory=RequestQueue)
     worker: asyncio.Task | None = None
-    generation: int = 0
+    active: asyncio.Task | None = None
+    voice: discord.VoiceClient | None = None
     current: str | None = None
+    target: object = None
     playlist: PlaylistSession | None = None
+    stopping: bool = False
+    reconnecting: bool = False
+
+
+class ProgressAudio(discord.AudioSource):
+    def __init__(self, source):
+        self.source = source
+        self.last_frame = time.monotonic()
+        self.cleaned = False
+
+    def read(self):
+        data = self.source.read()
+        if data:
+            self.last_frame = time.monotonic()
+        return data
+
+    def is_opus(self):
+        return self.source.is_opus()
+
+    def cleanup(self):
+        if not self.cleaned:
+            self.cleaned = True
+            self.source.cleanup()
+
+
+def make_audio(info, executable='ffmpeg'):
+    headers = ''.join(f'{k}: {v}\r\n' for k, v in info.get('http_headers', {}).items()
+                      if '\r' not in k + str(v) and '\n' not in k + str(v))
+    before = '-nostdin'
+    if info['url'].startswith(('http://', 'https://')):
+        before += ' -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 3 -rw_timeout 15000000'
+    if headers:
+        before += ' -headers ' + shlex.quote(headers)
+    # discord.py expects a real file handle here, not subprocess.DEVNULL.
+    with open(os.devnull, 'wb') as errors:
+        return ProgressAudio(discord.FFmpegOpusAudio(
+            info['url'], executable=executable, before_options=before,
+            options='-vn -loglevel error', bitrate=128, stderr=errors,
+        ))
+
+
+def channel_config_candidates():
+    return list(dict.fromkeys((CHANNEL_CONFIG_PATH, Path(tempfile.gettempdir()) / 'channels.json')))
 
 
 class MusicBot(discord.Client):
     def __init__(self):
         intents = discord.Intents.none()
-        intents.guilds = True
-        intents.guild_messages = True
-        intents.voice_states = True
-        intents.message_content = True
-        super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
+        intents.guilds = intents.guild_messages = intents.voice_states = intents.message_content = True
+        super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none(), max_messages=None)
         self.states = {}
         self.channels = self.load_channels()
+        self.resolver = MediaResolver()
+        self.config_lock = asyncio.Lock()
+        self.closing = False
+        self.supervisor = None
+
+    async def setup_hook(self):
+        self.supervisor = asyncio.create_task(self.supervise(), name='player-supervisor')
+
+    async def supervise(self):
+        while not self.closing:
+            await asyncio.sleep(10)
+            for guild_id in list(self.states):
+                self.state_for(guild_id)
 
     def load_channels(self):
         for path in channel_config_candidates():
-            if not path.exists():
-                continue
             try:
                 data = json.loads(path.read_text(encoding='utf-8'))
-                log.info('Loaded channel config from %s', path)
-                return {int(guild_id): int(channel_id) for guild_id, channel_id in data.items()}
+                if not isinstance(data, dict):
+                    continue
+                return {int(g): int(c) for g, c in data.items()}
             except (OSError, ValueError, TypeError):
-                log.warning('Could not read %s; trying next channel config path', path)
+                continue
         return {}
 
     def save_channels(self):
-        data = {str(guild_id): channel_id for guild_id, channel_id in self.channels.items()}
-        text = json.dumps(data, ensure_ascii=False, indent=2)
+        data = json.dumps({str(g): c for g, c in self.channels.items()}, indent=2)
         last_error = None
         for path in channel_config_candidates():
+            temporary = None
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(text, encoding='utf-8')
-                log.info('Saved channel config to %s', path)
-                return path
+                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as file:
+                    temporary = Path(file.name)
+                    file.write(data)
+                os.replace(temporary, path)
+                return
             except OSError as error:
                 last_error = error
-                log.warning('Could not save channel config to %s: %s', path, error)
-        raise last_error or OSError('Could not save channel config')
-
-    def is_auto_music_channel(self, channel):
-        return isinstance(channel, discord.TextChannel) and channel.name.lower().endswith(CHANNEL_NAME_SUFFIX)
+            finally:
+                if temporary:
+                    with contextlib.suppress(OSError):
+                        temporary.unlink(missing_ok=True)
+        raise last_error or OSError('Channel config is not writable')
 
     def should_handle_channel(self, channel):
+        if not isinstance(channel, discord.TextChannel):
+            return False
         configured = self.channels.get(channel.guild.id)
         if configured is not None:
             return channel.id == configured
-        if self.is_auto_music_channel(channel):
-            return True
-        return channel.id == DEFAULT_CHANNEL_ID
+        return channel.name.lower().endswith(CHANNEL_NAME_SUFFIX) or channel.id == DEFAULT_CHANNEL_ID
 
     def state_for(self, guild_id):
         state = self.states.get(guild_id)
         if state is None:
-            state = GuildState()
-            state.worker = asyncio.create_task(self.player(guild_id, state))
-            self.states[guild_id] = state
+            state = self.states[guild_id] = GuildState()
+        if not state.worker or state.worker.done():
+            if state.worker and not state.worker.cancelled() and state.worker.exception():
+                log.error('Restarting failed player guild=%s', guild_id)
+            state.worker = asyncio.create_task(self.player(guild_id, state), name=f'player-{guild_id}')
         return state
 
     async def say(self, channel, text):
         try:
-            await channel.send(text[:1900])
-        except discord.HTTPException:
-            log.warning('Could not send status message')
+            await asyncio.wait_for(channel.send(text[:1900]), STATUS_TIMEOUT)
+        except (discord.HTTPException, TimeoutError, OSError):
+            log.warning('Status message failed channel=%s', channel.id)
 
     async def on_ready(self):
-        log.info('Connected as %s; default_channel=%s; channel_suffix=%s; configured_guilds=%s', self.user, DEFAULT_CHANNEL_ID, CHANNEL_NAME_SUFFIX, len(self.channels))
-
-    def clear_queue(self, state):
-        while not state.queue.empty():
-            state.queue.get_nowait()
-            state.queue.task_done()
-
-    def enqueue_playlist_batch(self, state, channel):
-        if not state.playlist:
-            return 0, 0
-        free_slots = state.queue.maxsize - state.queue.qsize()
-        if free_slots <= 0:
-            return 0, len(state.playlist.items) - state.playlist.offset
-        amount = min(PLAYLIST_BATCH_SIZE, free_slots, len(state.playlist.items) - state.playlist.offset)
-        start = state.playlist.offset
-        for item_query, title in state.playlist.items[start:start + amount]:
-            state.queue.put_nowait((channel, item_query, title))
-        state.playlist.offset += amount
-        left = len(state.playlist.items) - state.playlist.offset
-        return amount, left
+        log.info('Connected as %s; guilds=%s; suffix=%s', self.user, len(self.guilds), CHANNEL_NAME_SUFFIX)
 
     async def configure_channel(self, message, parts):
         perms = message.author.guild_permissions
         if not (perms.manage_guild or perms.administrator):
-            await self.say(message.channel, 'Настраивать канал может только участник с Manage Server или Administrator.')
+            await self.say(message.channel, 'Настраивать канал может только участник с правом «Управлять сервером».')
             return
-        if len(parts) != 2 or not parts[1].isdigit():
-            await self.say(message.channel, 'Формат: lool channel_id')
+        if len(parts) == 2 and parts[1].lower() == 'auto':
+            self.channels.pop(message.guild.id, None)
+            response = f'Автовыбор включён: слушаю каналы с окончанием {CHANNEL_NAME_SUFFIX}.'
+        elif len(parts) == 2 and parts[1].isdigit():
+            channel_id = int(parts[1])
+            if not isinstance(message.guild.get_channel(channel_id), discord.TextChannel):
+                await self.say(message.channel, 'Не вижу текстовый канал с таким ID на этом сервере.')
+                return
+            self.channels[message.guild.id] = channel_id
+            response = f'Готово. На этом сервере слушаю только <#{channel_id}>.'
+        else:
+            await self.say(message.channel, 'Формат: lool channel_id или lool auto')
             return
-        channel_id = int(parts[1])
-        channel = message.guild.get_channel(channel_id)
-        if not isinstance(channel, discord.TextChannel):
-            await self.say(message.channel, 'Не вижу текстовый канал с таким ID на этом сервере.')
-            return
-        self.channels[message.guild.id] = channel_id
-        try:
-            saved_to = self.save_channels()
-        except OSError:
-            await self.say(message.channel, f'Канал применён до перезапуска, но файл настройки сохранить не получилось. Можно не использовать lool: просто назови музыкальный канал с окончанием {CHANNEL_NAME_SUFFIX}.')
-            return
-        await self.say(message.channel, f'Готово. На этом сервере слушаю только <#{channel_id}>. Настройка сохранена в {saved_to}.')
+        async with self.config_lock:
+            try:
+                await asyncio.to_thread(self.save_channels)
+            except OSError:
+                response += ' Файл сохранить не удалось; ручная настройка действует до перезапуска.'
+        await self.say(message.channel, response)
+
+    async def disconnect_voice(self, voice):
+        if voice:
+            voice.stop()
+            try:
+                await asyncio.wait_for(voice.disconnect(force=True), VOICE_TIMEOUT)
+            except (TimeoutError, discord.DiscordException):
+                log.warning('Voice disconnect timed out or failed')
+                voice.cleanup()
+
+    def cancel_active(self, state):
+        if state.active and not state.active.done():
+            state.active.cancel()
+        if state.voice:
+            state.voice.stop()
 
     async def on_message(self, message):
-        if message.author.bot or not message.guild:
+        if self.closing or message.author.bot or not message.guild:
             return
         text = message.content.strip()
         if not text:
             return
-
         parts = text.split()
-        if parts and parts[0].lower() == 'lool':
+        if parts[0].lower() == 'lool':
             await self.configure_channel(message, parts)
             return
-
         if not self.should_handle_channel(message.channel):
             return
-
         state = self.state_for(message.guild.id)
         action, query = parse(text)
-        playlist = None
-        if action == 'play' and query and is_url(query):
+        member_voice = getattr(message.author, 'voice', None)
+        target = member_voice.channel if member_voice else None
+        if not isinstance(target, discord.VoiceChannel):
+            await self.say(message.channel, 'Сначала зайди в обычный голосовой канал.')
+            return
+        vc = message.guild.voice_client
+        active_target = vc.channel if vc else state.target
+        if active_target and active_target != target and (vc or state.current or state.queue.qsize()):
+            await self.say(message.channel, 'Зайди в мой голосовой канал, чтобы управлять музыкой.')
+            return
+        if state.stopping:
+            await self.say(message.channel, 'Останавливаюсь. Повтори запрос через пару секунд.')
+            return
+        if action == 'queue':
+            upcoming = [item.label for item in list(state.queue.items)[:15]]
+            tail = ''
+            if state.playlist:
+                tail = f'\nВ плейлисте осталось: {len(state.playlist.items) - state.playlist.offset}. Напиши «дальше».'
+            await self.say(message.channel, 'Сейчас: ' + (state.current or 'тишина') + '\nОчередь:\n' +
+                           ('\n'.join(upcoming) or 'пуста') + tail)
+            return
+        if action == 'stop':
+            state.stopping = True
+            state.queue.clear()
+            state.playlist = None
+            self.cancel_active(state)
             try:
-                playlist = await asyncio.to_thread(extract_playlist, query)
-            except Exception as error:
-                log.warning('Playlist extraction failed in guild %s: %s', message.guild.id, type(error).__name__)
+                if state.active:
+                    await asyncio.gather(state.active, return_exceptions=True)
+                await self.disconnect_voice(vc or state.voice)
+                state.voice = state.target = None
+            finally:
+                state.stopping = False
+            await self.say(message.channel, 'Остановлено, очередь очищена.')
+            return
+        if action == 'skip':
+            if state.active and not state.active.done():
+                self.cancel_active(state)
+            elif state.queue.qsize():
+                await state.queue.get()
+            await self.say(message.channel, 'Перехожу к следующему треку.')
+            return
+        if action in {'pause', 'resume'}:
+            if vc and action == 'pause' and vc.is_playing():
+                vc.pause()
+                response = 'Пауза.'
+            elif vc and action == 'resume' and vc.is_paused():
+                vc.resume()
+                response = 'Продолжаю.'
+            else:
+                response = 'Сейчас нет трека для этого действия.'
+            await self.say(message.channel, response)
+            return
+        if action == 'playlist_next':
+            added, left = self.enqueue_playlist_batch(state, message.channel, target)
+            if added:
+                state.target = target
+                response = f'Добавлено из плейлиста: {added}. Осталось: {left}.'
+            else:
+                response = 'Сначала скинь ссылку на плейлист.' if not state.playlist else (
+                    'Плейлист закончился.' if not left else 'Очередь заполнена, попробуй позже.')
+            await self.say(message.channel, response)
+            return
+        if not query or len(query) > 500:
+            await self.say(message.channel, 'Напиши название или ссылку длиной до 500 символов.')
+            return
+        if state.queue.full():
+            await self.say(message.channel, 'Очередь заполнена (50 запросов).')
+            return
+        state.target = target
+        state.queue.put(Request(message.channel, target, query, query))
+        await self.say(message.channel, 'Добавлено: ' + discord.utils.escape_markdown(query))
 
-        async with state.lock:
-            member_voice = getattr(message.author, 'voice', None)
-            target = member_voice.channel if member_voice else None
-            if not isinstance(target, discord.VoiceChannel):
-                await self.say(message.channel, 'Сначала зайди в обычный голосовой канал.')
-                return
-            vc = message.guild.voice_client
-            if vc and vc.channel != target:
-                await self.say(message.channel, 'Зайди в мой голосовой канал, чтобы заказать трек или управлять музыкой.')
-                return
+    def enqueue_playlist_batch(self, state, channel, target, front=False):
+        session = state.playlist
+        if not session:
+            return 0, 0
+        count = min(PLAYLIST_BATCH_SIZE, state.queue.maxsize - state.queue.qsize(),
+                    len(session.items) - session.offset)
+        batch = session.items[session.offset:session.offset + count]
+        for query, title in reversed(batch) if front else batch:
+            state.queue.put(Request(channel, target, query, title, 'track'), front=front)
+        session.offset += count
+        return count, len(session.items) - session.offset
+
+    async def ensure_voice(self, request, state):
+        vc = request.channel.guild.voice_client
+        if vc and vc.is_connected():
+            if vc.channel != request.voice_channel:
+                raise ValueError('Voice channel changed')
             state.voice = vc
-            if action == 'queue':
-                upcoming = [item[2] for item in list(state.queue._queue)]
-                tail = ''
-                if state.playlist:
-                    left = len(state.playlist.items) - state.playlist.offset
-                    tail = f'\nПлейлист: {state.playlist.title}, осталось не загружено: {left}'
-                await self.say(message.channel, 'Сейчас: ' + (state.current or 'тишина') + '\nОчередь:\n' + ('\n'.join(upcoming[:15]) or 'пуста') + tail)
+            return vc
+        state.reconnecting = True
+        try:
+            if vc:
+                await self.disconnect_voice(vc)
+            state.voice = await asyncio.wait_for(
+                request.voice_channel.connect(timeout=VOICE_TIMEOUT, reconnect=True, self_deaf=True),
+                VOICE_TIMEOUT + 2,
+            )
+            return state.voice
+        except BaseException:
+            # connect() registers a voice client before the handshake has finished.
+            await self.disconnect_voice(request.channel.guild.voice_client)
+            raise
+        finally:
+            state.reconnecting = False
+
+    async def wait_audio(self, voice, source, done, interval=1.0, stall_timeout=AUDIO_STALL_TIMEOUT):
+        paused_at = None
+        while True:
+            try:
+                error = await asyncio.wait_for(asyncio.shield(done), interval)
+            except TimeoutError:
+                pass
+            else:
+                if error:
+                    raise error
                 return
-            if action == 'stop':
-                state.generation += 1
-                self.clear_queue(state)
-                state.current = None
-                state.playlist = None
-                if vc:
-                    vc.stop()
-                    await vc.disconnect()
-                state.voice = None
-                await self.say(message.channel, 'Остановлено, очередь очищена.')
+            if voice.is_paused():
+                paused_at = paused_at or time.monotonic()
+                continue
+            if paused_at:
+                source.last_frame = time.monotonic()
+                paused_at = None
+            if not voice.is_playing():
+                # Handles a missing after callback, disconnect or an audio thread that died.
                 return
-            if action == 'skip':
-                state.generation += 1
-                if vc:
-                    vc.stop()
-                await self.say(message.channel, 'Перехожу к следующему треку.')
-                return
-            if action == 'playlist_next':
-                added, left = self.enqueue_playlist_batch(state, message.channel)
-                if added:
-                    await self.say(message.channel, f'Докинул из плейлиста: {added}. Осталось не загружено: {left}.')
-                elif state.playlist:
-                    await self.say(message.channel, 'Очередь заполнена или плейлист уже закончился.')
-                else:
-                    await self.say(message.channel, 'Сначала скинь ссылку на плейлист.')
-                return
-            if action in {'pause', 'resume'}:
-                if vc and action == 'pause' and vc.is_playing():
-                    vc.pause()
-                    await self.say(message.channel, 'Пауза.')
-                elif vc and action == 'resume' and vc.is_paused():
-                    vc.resume()
-                    await self.say(message.channel, 'Продолжаю.')
-                else:
-                    await self.say(message.channel, 'Сейчас нет трека для этого действия.')
-                return
-            if not query or len(query) > 500:
-                await self.say(message.channel, 'Напиши название или ссылку длиной до 500 символов.')
-                return
-            if state.queue.full():
-                await self.say(message.channel, f'Очередь заполнена ({QUEUE_MAX_SIZE} запросов).')
-                return
-            if not vc or not vc.is_connected():
-                try:
-                    state.voice = await target.connect(timeout=30, self_deaf=True)
-                except (discord.DiscordException, asyncio.TimeoutError):
-                    await self.say(message.channel, 'Не удалось подключиться. Проверь мои права Connect и Speak.')
-                    return
-            if playlist:
-                state.playlist = PlaylistSession(playlist['title'], playlist['items'])
-                added, left = self.enqueue_playlist_batch(state, message.channel)
-                await self.say(message.channel, f'Плейлист найден: {discord.utils.escape_markdown(state.playlist.title)}. Добавил {added} треков, осталось не загружено: {left}. Напиши «дальше», чтобы докинуть следующую порцию.')
-                return
-            state.queue.put_nowait((message.channel, query, query))
-            await self.say(message.channel, 'Добавлено: ' + discord.utils.escape_markdown(query))
+            if time.monotonic() - source.last_frame > stall_timeout:
+                raise TimeoutError('Audio stream stopped delivering frames')
+
+    async def play_request(self, request, state):
+        started = time.monotonic()
+        info = await self.resolver.resolve(request.query, request.mode)
+        log.info('Resolved guild=%s kind=%s seconds=%.2f', request.channel.guild.id, info['kind'],
+                 time.monotonic() - started)
+        if info['kind'] == 'playlist':
+            state.playlist = PlaylistSession(info['title'], info['items'])
+            added, left = self.enqueue_playlist_batch(state, request.channel, request.voice_channel, front=True)
+            await self.say(request.channel, f'Плейлист: {discord.utils.escape_markdown(info["title"])}. '
+                           f'Добавлено {added}, осталось {left}. Напиши «дальше» для следующей порции.')
+            return
+        voice = await self.ensure_voice(request, state)
+        source = None
+        done = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+
+        def finish(error):
+            if not done.done():
+                done.set_result(error)
+
+        try:
+            # Opus encoding is done by FFmpeg, rather than Python's audio thread.
+            source = make_audio(info)
+            voice.play(source, after=lambda error: loop.call_soon_threadsafe(finish, error))
+            state.current = info.get('title') or request.label
+            await self.say(request.channel, 'Играет: ' + discord.utils.escape_markdown(state.current))
+            await self.wait_audio(voice, source, done)
+        finally:
+            voice.stop()
+            if source:
+                await asyncio.to_thread(source.cleanup)
 
     async def player(self, guild_id, state):
-        while True:
-            channel, query, label = await state.queue.get()
-            version = state.generation
-            vc = state.voice
-            state.current = label
-            source = None
+        while not self.closing:
+            request = await state.queue.get()
+            state.current = request.label
+            state.active = asyncio.create_task(self.play_request(request, state))
             try:
-                info = await asyncio.to_thread(extract, query)
-                async with state.lock:
-                    if version != state.generation or vc is not state.voice or not vc or not vc.is_connected():
-                        continue
-                    done = asyncio.get_running_loop().create_future()
-                    loop = asyncio.get_running_loop()
-
-                    def finish(error):
-                        if not done.done():
-                            done.set_result(error)
-
-                    source = discord.FFmpegPCMAudio(
-                        info['url'],
-                        before_options='-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -rw_timeout 15000000',
-                        options='-vn',
-                    )
-                    vc.play(source, after=lambda error: loop.call_soon_threadsafe(finish, error))
-                    source = None
-                    state.current = info.get('title', label or query)
-                await self.say(channel, 'Играет: ' + discord.utils.escape_markdown(state.current or query))
-                error = await done
-                if error:
-                    await self.say(channel, 'Поток прервался. Перехожу к следующему запросу.')
+                await state.active
             except asyncio.CancelledError:
-                raise
+                if self.closing or asyncio.current_task().cancelling():
+                    raise
+                # A skip cancels only this track, leaving the guild worker alive.
             except Exception as error:
-                log.warning('Playback failed in guild %s: %s', guild_id, type(error).__name__)
-                if version == state.generation:
-                    await self.say(channel, 'Не удалось воспроизвести запрос. Попробуй другое название или ссылку; если повторяется — проверь журнал сервера и обнови yt-dlp.')
+                category = str(error) if isinstance(error, MediaError) else type(error).__name__
+                log.warning('Playback failed guild=%s error=%s', guild_id, category)
+                messages = {
+                    'authentication_required': 'Сервис требует вход или cookies.',
+                    'unsupported_url': 'yt-dlp не поддерживает эту ссылку.',
+                    'unavailable': 'Трек или плейлист недоступен.',
+                    'network_error': 'Сервис музыки не отвечает.',
+                    'TimeoutError': 'Превышено время ожидания поиска или аудиопотока.',
+                }
+                await self.say(request.channel, messages.get(category, 'Не удалось воспроизвести запрос.') +
+                               ' Перехожу к следующему.')
             finally:
-                if source:
-                    source.cleanup()
+                state.active = None
                 state.current = None
-                state.queue.task_done()
 
     async def on_voice_state_update(self, member, before, after):
-        if member.id != self.user.id or not before.channel or after.channel is not None:
+        if not self.user or member.id != self.user.id or not before.channel or after.channel is not None:
             return
         state = self.states.get(before.channel.guild.id)
-        if not state:
-            return
-        state.generation += 1
-        self.clear_queue(state)
-        if state.voice:
-            state.voice.stop()
-        state.voice = None
+        if state and not state.reconnecting and not state.stopping:
+            state.queue.clear()
+            self.cancel_active(state)
+            state.voice = state.target = None
 
-    async def close(self):
-        for state in self.states.values():
+    async def on_guild_remove(self, guild):
+        state = self.states.pop(guild.id, None)
+        if state:
             if state.worker:
                 state.worker.cancel()
-        for vc in self.voice_clients:
-            await vc.disconnect(force=True)
-        await asyncio.gather(*(state.worker for state in self.states.values() if state.worker), return_exceptions=True)
+                await asyncio.gather(state.worker, return_exceptions=True)
+            await self.disconnect_voice(state.voice)
+
+    async def close(self):
+        self.closing = True
+        if self.supervisor:
+            self.supervisor.cancel()
+            await asyncio.gather(self.supervisor, return_exceptions=True)
+        for state in self.states.values():
+            if state.voice:
+                state.voice.stop()
+            if state.worker:
+                state.worker.cancel()
+        await asyncio.gather(*(s.worker for s in self.states.values() if s.worker), return_exceptions=True)
+        await self.resolver.close()
+        await asyncio.gather(*(self.disconnect_voice(v) for v in list(self.voice_clients)), return_exceptions=True)
         await super().close()
 
 
+async def run_bot(token):
+    async with MusicBot() as client:
+        loop = asyncio.get_running_loop()
+        if os.name == 'posix':
+            loop.add_signal_handler(signal.SIGTERM, lambda: asyncio.create_task(client.close()))
+        await client.start(token, reconnect=True)
+
+
 if __name__ == '__main__':
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
     token = os.getenv('DISCORD_TOKEN', '').strip()
     if not token:
         raise SystemExit('Set DISCORD_TOKEN in environment or .env')
     for binary in ('ffmpeg', 'deno'):
         if not shutil.which(binary):
             raise SystemExit(f'Install {binary} and add it to PATH')
-    MusicBot().run(token)
+    try:
+        asyncio.run(run_bot(token))
+    except KeyboardInterrupt:
+        pass
