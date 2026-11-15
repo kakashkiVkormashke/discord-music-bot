@@ -4,6 +4,9 @@ import logging
 import os
 import re
 import shutil
+import tempfile
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
@@ -20,6 +23,81 @@ PLAYLIST_BATCH_SIZE = max(1, min(int(os.getenv('PLAYLIST_BATCH_SIZE', '25')), 50
 PLAYLIST_MAX_ITEMS = max(PLAYLIST_BATCH_SIZE, int(os.getenv('PLAYLIST_MAX_ITEMS', '300')))
 QUEUE_MAX_SIZE = 50
 log = logging.getLogger('music')
+BUILD = 'pcm-diag-20261115'
+
+
+def safe_diagnostic(text):
+    """Keep useful HTTP/codec errors while hiding signed media URLs."""
+    return re.sub(r'https?://[^\s\'"<>]+', '<media-url>', str(text), flags=re.I)[-2000:]
+
+
+class DiagnosticPCM(discord.FFmpegPCMAudio):
+    """The existing PCM output with counters and captured FFmpeg stderr."""
+
+    def __init__(self, url, *, playback_id, **kwargs):
+        self.playback_id = playback_id
+        self.frames = 0
+        self.started = time.monotonic()
+        self.last_frame = None
+        self._diagnostic_closed = False
+        self._diagnostic_lock = threading.Lock()
+        self._diagnostic_errors = None
+        try:
+            self._diagnostic_errors = tempfile.TemporaryFile(mode='w+b')
+        except OSError:
+            log.warning('Cannot capture FFmpeg stderr; using container stderr')
+        try:
+            super().__init__(url, stderr=self._diagnostic_errors, **kwargs)
+        except BaseException:
+            self.cleanup()
+            raise
+        log.info('audio_open id=%s pid=%s', playback_id, self._process.pid)
+
+    def read(self):
+        frame = super().read()
+        if frame:
+            self.frames += 1
+            self.last_frame = time.monotonic()
+            if self.frames == 1:
+                log.info('audio_first_frame id=%s bytes=%s after=%.2fs',
+                         self.playback_id, len(frame), self.last_frame - self.started)
+        return frame
+
+    def error_tail(self):
+        errors = self._diagnostic_errors
+        if errors is None or errors.closed:
+            return ''
+        # Called after the FFmpeg child has stopped.
+        position = errors.tell()
+        try:
+            errors.seek(0, os.SEEK_END)
+            errors.seek(max(0, errors.tell() - 2000))
+            return safe_diagnostic(errors.read().decode('utf-8', errors='replace')).strip()
+        finally:
+            errors.seek(position)
+
+    def cleanup(self):
+        lock = getattr(self, '_diagnostic_lock', None)
+        if lock is None or not lock.acquire(blocking=False):
+            return
+        try:
+            if self._diagnostic_closed:
+                return
+            self._diagnostic_closed = True
+            process = getattr(self, '_process', None)
+            try:
+                super().cleanup()
+            finally:
+                tail = self.error_tail()
+                code = process.poll() if hasattr(process, 'poll') else None
+                log.info('audio_closed id=%s frames=%s returncode=%s elapsed=%.2fs',
+                         self.playback_id, self.frames, code, time.monotonic() - self.started)
+                if tail:
+                    log.warning('ffmpeg_stderr id=%s: %s', self.playback_id, tail)
+                if self._diagnostic_errors is not None:
+                    self._diagnostic_errors.close()
+        finally:
+            lock.release()
 
 
 def parse(text):
@@ -31,6 +109,7 @@ def parse(text):
         'pause': {'пауза', 'поставь на паузу'},
         'resume': {'продолжи', 'продолжи музыку', 'сними с паузы'},
         'queue': {'очередь', 'покажи очередь'},
+        'diagnostics': {'диагностика', 'статус бота'},
         'playlist_next': {'дальше', 'еще', 'ещё', 'следующие', 'следующая пачка', 'загрузи дальше', 'докинь плейлист'},
     }
     for action, phrases in commands.items():
@@ -143,6 +222,8 @@ class GuildState:
     generation: int = 0
     current: str | None = None
     playlist: PlaylistSession | None = None
+    stage: str = 'ожидание'
+    audio: DiagnosticPCM | None = None
 
 
 class MusicBot(discord.Client):
@@ -209,7 +290,9 @@ class MusicBot(discord.Client):
             log.warning('Could not send status message')
 
     async def on_ready(self):
-        log.info('Connected as %s; default_channel=%s; channel_suffix=%s; configured_guilds=%s', self.user, DEFAULT_CHANNEL_ID, CHANNEL_NAME_SUFFIX, len(self.channels))
+        log.info('build=%s Connected as %s; default_channel=%s; channel_suffix=%s; configured_guilds=%s; discord=%s; yt_dlp=%s',
+                 BUILD, self.user, DEFAULT_CHANNEL_ID, CHANNEL_NAME_SUFFIX, len(self.channels),
+                 discord.__version__, yt_dlp.version.__version__)
 
     def clear_queue(self, state):
         while not state.queue.empty():
@@ -268,12 +351,36 @@ class MusicBot(discord.Client):
 
         state = self.state_for(message.guild.id)
         action, query = parse(text)
+        if action == 'diagnostics':
+            vc = message.guild.voice_client
+            voice = getattr(message.guild.me, 'voice', None)
+            audio = state.audio
+            frames = audio.frames if audio else 0
+            age = time.monotonic() - audio.last_frame if audio and audio.last_frame else None
+            stage = 'аудиокадры получены' if frames else state.stage
+            await self.say(message.channel, f'Версия: {BUILD}\n'
+                           f'Этап: {stage}\n'
+                           f'Голос подключён: {bool(vc and vc.is_connected())}\n'
+                           f'Плеер запущен: {bool(vc and vc.is_playing())}\n'
+                           f'Пауза: {bool(vc and vc.is_paused())}\n'
+                           f'Получено аудиокадров: {frames}\n'
+                           f'Последний кадр: {round(age, 1) if age is not None else "нет"} сек назад\n'
+                           f'Сервер заглушил бота: {getattr(voice, "mute", None)}\n'
+                           f'Микрофон бота выключен: {getattr(voice, "self_mute", None)}\n'
+                           f'Говорить запрещено (suppress): {getattr(voice, "suppress", None)}')
+            return
+        log.info('request guild=%s action=%s', message.guild.id, action)
         playlist = None
         if action == 'play' and query and is_url(query):
+            probe_started = time.monotonic()
+            log.info('playlist_probe_start guild=%s', message.guild.id)
             try:
                 playlist = await asyncio.to_thread(extract_playlist, query)
             except Exception as error:
                 log.warning('Playlist extraction failed in guild %s: %s', message.guild.id, type(error).__name__)
+            finally:
+                log.info('playlist_probe_done guild=%s elapsed=%.2fs', message.guild.id,
+                         time.monotonic() - probe_started)
 
         async with state.lock:
             member_voice = getattr(message.author, 'voice', None)
@@ -357,8 +464,14 @@ class MusicBot(discord.Client):
             vc = state.voice
             state.current = label
             source = None
+            playback_id = f'{guild_id}-{time.monotonic_ns()}'
+            started = time.monotonic()
             try:
+                state.stage = 'поиск аудио'
+                log.info('extract_start id=%s kind=%s', playback_id, 'url' if is_url(query) else 'search')
                 info = await asyncio.to_thread(extract, query)
+                log.info('extract_done id=%s elapsed=%.2fs format=%s protocol=%s',
+                         playback_id, time.monotonic() - started, info.get('format_id'), info.get('protocol'))
                 async with state.lock:
                     if version != state.generation or vc is not state.voice or not vc or not vc.is_connected():
                         continue
@@ -369,28 +482,34 @@ class MusicBot(discord.Client):
                         if not done.done():
                             done.set_result(error)
 
-                    source = discord.FFmpegPCMAudio(
+                    source = DiagnosticPCM(
                         info['url'],
+                        playback_id=playback_id,
                         before_options='-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -rw_timeout 15000000',
-                        options='-vn',
+                        options='-vn -loglevel warning',
                     )
+                    state.audio = source
+                    state.stage = 'чтение аудиопотока'
                     vc.play(source, after=lambda error: loop.call_soon_threadsafe(finish, error))
                     source = None
                     state.current = info.get('title', label or query)
                 await self.say(channel, 'Играет: ' + discord.utils.escape_markdown(state.current or query))
                 error = await done
                 if error:
+                    log.warning('audio_error id=%s: %s', playback_id, safe_diagnostic(error))
                     await self.say(channel, 'Поток прервался. Перехожу к следующему запросу.')
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                log.warning('Playback failed in guild %s: %s', guild_id, type(error).__name__)
+                log.warning('Playback failed id=%s: %s: %s', playback_id, type(error).__name__, safe_diagnostic(error))
                 if version == state.generation:
                     await self.say(channel, 'Не удалось воспроизвести запрос. Попробуй другое название или ссылку; если повторяется — проверь журнал сервера и обнови yt-dlp.')
             finally:
                 if source:
                     source.cleanup()
                 state.current = None
+                state.stage = 'ожидание'
+                state.audio = None
                 state.queue.task_done()
 
     async def on_voice_state_update(self, member, before, after):
@@ -416,10 +535,11 @@ class MusicBot(discord.Client):
 
 
 if __name__ == '__main__':
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s', force=True)
     token = os.getenv('DISCORD_TOKEN', '').strip()
     if not token:
         raise SystemExit('Set DISCORD_TOKEN in environment or .env')
     for binary in ('ffmpeg', 'deno'):
         if not shutil.which(binary):
             raise SystemExit(f'Install {binary} and add it to PATH')
-    MusicBot().run(token)
+    MusicBot().run(token, log_handler=None)
