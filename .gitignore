@@ -3,6 +3,3 @@
 __pycache__/
 *.pyc
 channels.json
-.tools/
-.pytest_cache/
-data/
