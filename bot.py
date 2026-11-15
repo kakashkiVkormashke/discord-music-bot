@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from importlib.metadata import version
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -23,7 +24,8 @@ PLAYLIST_BATCH_SIZE = max(1, min(int(os.getenv('PLAYLIST_BATCH_SIZE', '25')), 50
 PLAYLIST_MAX_ITEMS = max(PLAYLIST_BATCH_SIZE, int(os.getenv('PLAYLIST_MAX_ITEMS', '300')))
 QUEUE_MAX_SIZE = 50
 log = logging.getLogger('music')
-BUILD = 'pcm-diag-20261115'
+BUILD = 'pcm-dave016-20261115'
+DAVEY_VERSION = version('davey')
 
 
 def safe_diagnostic(text):
@@ -290,9 +292,9 @@ class MusicBot(discord.Client):
             log.warning('Could not send status message')
 
     async def on_ready(self):
-        log.info('build=%s Connected as %s; default_channel=%s; channel_suffix=%s; configured_guilds=%s; discord=%s; yt_dlp=%s',
+        log.info('build=%s Connected as %s; default_channel=%s; channel_suffix=%s; configured_guilds=%s; discord=%s; yt_dlp=%s; davey=%s',
                  BUILD, self.user, DEFAULT_CHANNEL_ID, CHANNEL_NAME_SUFFIX, len(self.channels),
-                 discord.__version__, yt_dlp.version.__version__)
+                 discord.__version__, yt_dlp.version.__version__, DAVEY_VERSION)
 
     def clear_queue(self, state):
         while not state.queue.empty():
@@ -359,6 +361,7 @@ class MusicBot(discord.Client):
             age = time.monotonic() - audio.last_frame if audio and audio.last_frame else None
             stage = 'аудиокадры получены' if frames else state.stage
             await self.say(message.channel, f'Версия: {BUILD}\n'
+                           f'discord.py: {discord.__version__}; davey: {DAVEY_VERSION}\n'
                            f'Этап: {stage}\n'
                            f'Голос подключён: {bool(vc and vc.is_connected())}\n'
                            f'Плеер запущен: {bool(vc and vc.is_playing())}\n'

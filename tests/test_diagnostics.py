@@ -10,6 +10,11 @@ import pytest
 import bot
 
 
+def test_voice_dependencies_are_the_compatible_pair():
+    assert bot.discord.__version__ == '2.7.1'
+    assert bot.DAVEY_VERSION == '0.1.6'
+
+
 def test_redaction():
     result = bot.safe_diagnostic('403 Forbidden https://media.example/audio?secret=123 and HTTPS://other.example/key')
     assert 'Forbidden' in result
