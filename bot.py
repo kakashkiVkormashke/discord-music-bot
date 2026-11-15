@@ -167,11 +167,17 @@ class ProgressAudio(discord.AudioSource):
         self.source = source
         self.last_frame = time.monotonic()
         self.cleaned = False
+        self.frames_read = 0
+
+    @property
+    def _current_error(self):
+        return getattr(self.source, '_current_error', None)
 
     def read(self):
         data = self.source.read()
         if data:
             self.last_frame = time.monotonic()
+            self.frames_read += 1
         return data
 
     def is_opus(self):
@@ -193,9 +199,9 @@ def make_audio(info, executable='ffmpeg'):
         before += ' -headers ' + shlex.quote(headers)
     # discord.py expects a real file handle here, not subprocess.DEVNULL.
     with open(os.devnull, 'wb') as errors:
-        return ProgressAudio(discord.FFmpegOpusAudio(
+        return ProgressAudio(discord.FFmpegPCMAudio(
             info['url'], executable=executable, before_options=before,
-            options='-vn -loglevel error', bitrate=128, stderr=errors,
+            options='-vn -loglevel error', stderr=errors,
         ))
 
 
@@ -467,6 +473,16 @@ class MusicBot(discord.Client):
             if time.monotonic() - source.last_frame > stall_timeout:
                 raise TimeoutError('Audio stream stopped delivering frames')
 
+    async def wait_audio_started(self, source, done, timeout=15):
+        async with asyncio.timeout(timeout):
+            while not source.frames_read:
+                if done.done():
+                    error = done.result() or source._current_error
+                    if error:
+                        raise error
+                    raise MediaError('empty_audio')
+                await asyncio.sleep(0.05)
+
     async def play_request(self, request, state):
         started = time.monotonic()
         info = await self.resolver.resolve(request.query, request.mode)
@@ -488,9 +504,10 @@ class MusicBot(discord.Client):
                 done.set_result(error)
 
         try:
-            # Opus encoding is done by FFmpeg, rather than Python's audio thread.
+            # Keep the proven PCM path; discord.py encodes complete 20 ms frames.
             source = make_audio(info)
             voice.play(source, after=lambda error: loop.call_soon_threadsafe(finish, error))
+            await self.wait_audio_started(source, done)
             state.current = info.get('title') or request.label
             await self.say(request.channel, 'Играет: ' + discord.utils.escape_markdown(state.current))
             await self.wait_audio(voice, source, done)
@@ -518,6 +535,7 @@ class MusicBot(discord.Client):
                     'unsupported_url': 'yt-dlp не поддерживает эту ссылку.',
                     'unavailable': 'Трек или плейлист недоступен.',
                     'network_error': 'Сервис музыки не отвечает.',
+                    'empty_audio': 'Не удалось получить звуковой поток: FFmpeg завершился без аудио.',
                     'TimeoutError': 'Превышено время ожидания поиска или аудиопотока.',
                 }
                 await self.say(request.channel, messages.get(category, 'Не удалось воспроизвести запрос.') +

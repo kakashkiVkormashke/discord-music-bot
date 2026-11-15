@@ -13,6 +13,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - run: sudo apt-get update && sudo apt-get install -y libopus0
       - run: python -m pip install -r requirements-dev.txt imageio-ffmpeg
       - run: python -m pip check
       - run: python -m pytest -q

@@ -191,6 +191,29 @@ async def test_timeout_error_from_audio_callback_is_not_swallowed():
         await bot.MusicBot.wait_audio(None, voice, source, done, interval=0.001)
 
 
+async def test_no_playing_status_when_ffmpeg_produces_no_frames(client):
+    source = SimpleNamespace(frames_read=0, _current_error=None)
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    with pytest.raises(bot.MediaError, match='empty_audio'):
+        await client.wait_audio_started(source, done)
+
+
+async def test_startup_reports_audio_source_failure(client):
+    error = RuntimeError('ffmpeg failed')
+    source = SimpleNamespace(frames_read=0, _current_error=error)
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    with pytest.raises(RuntimeError, match='ffmpeg failed'):
+        await client.wait_audio_started(source, done)
+
+
+async def test_wrapper_exposes_ffmpeg_error():
+    error = RuntimeError('ffmpeg failed')
+    wrapped = bot.ProgressAudio(SimpleNamespace(_current_error=error, cleanup=lambda: None))
+    assert wrapped._current_error is error
+
+
 async def test_pause_does_not_trigger_stall():
     voice = Mock()
     voice.is_playing.return_value = True
@@ -215,7 +238,8 @@ async def test_late_callback_after_cancel_does_not_corrupt_next_playback(client,
     client.resolver.resolve = AsyncMock(return_value={'kind': 'track', 'url': 'https://example.com/audio', 'title': 'title'})
     sources = []
     callbacks = []
-    monkeypatch.setattr(bot.discord, 'FFmpegOpusAudio', lambda *a, **k: sources.append(Mock()) or sources[-1])
+    monkeypatch.setattr(bot.discord, 'FFmpegPCMAudio', lambda *a, **k: sources.append(Mock()) or sources[-1])
+    client.wait_audio_started = AsyncMock()
     voice.play.side_effect = lambda source, after: callbacks.append(after)
     request = fake_request()
     state = bot.GuildState()
