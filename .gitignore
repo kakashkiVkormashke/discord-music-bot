@@ -3,7 +3,3 @@
 __pycache__/
 *.pyc
 channels.json
-
-# Account cookies must never be committed or copied into the image.
-*cookie*.txt
-data/
