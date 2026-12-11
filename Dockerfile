@@ -6,6 +6,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && pip check
 RUN useradd --create-home bot
-COPY bot.py .
-USER bot
-CMD ["python", "-u", "bot.py"]
+RUN mkdir -p /app/data && chown bot:bot /app/data
+COPY bot.py dj.py dj_store.py entrypoint.py ./
+CMD ["python", "-u", "entrypoint.py"]

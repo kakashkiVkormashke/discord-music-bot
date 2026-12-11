@@ -16,3 +16,12 @@ jobs:
       - run: python -m pip install -r requirements-dev.txt
       - run: python -m pip check
       - run: python -m pytest -q
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t music-dj-check .
+      - name: Mounted data directory is writable after dropping privileges
+        run: |
+          mkdir -p "$RUNNER_TEMP/dj-data"
+          docker run --rm -v "$RUNNER_TEMP/dj-data:/app/data" --entrypoint python music-dj-check -c "import os, entrypoint; from dj_store import DJStore; entrypoint.os.execv=lambda *args: DJStore('/app/data/dj.sqlite3').close(); entrypoint.main(); assert os.getuid() != 0; print('Persistent SQLite is writable as bot')"

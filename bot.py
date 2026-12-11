@@ -17,6 +17,8 @@ import yt_dlp
 from dotenv import load_dotenv
 
 load_dotenv()
+from dj import DJMixin, Radio, DJ_CHANNEL_ID, radio_allowed
+from dj_store import track_key
 DEFAULT_CHANNEL_ID = int(os.getenv('TEXT_CHANNEL_ID', '1429229290540503061'))
 CHANNEL_CONFIG_PATH = Path(os.getenv('CHANNEL_CONFIG_PATH', 'channels.json'))
 CHANNEL_NAME_SUFFIX = os.getenv('CHANNEL_NAME_SUFFIX', '_ms').strip().lower() or '_ms'
@@ -24,7 +26,7 @@ PLAYLIST_BATCH_SIZE = max(1, min(int(os.getenv('PLAYLIST_BATCH_SIZE', '25')), 50
 PLAYLIST_MAX_ITEMS = max(PLAYLIST_BATCH_SIZE, int(os.getenv('PLAYLIST_MAX_ITEMS', '300')))
 QUEUE_MAX_SIZE = 50
 log = logging.getLogger('music')
-BUILD = 'pcm-search-fallback-20261211'
+BUILD = 'pcm-dj-20261212'
 DAVEY_VERSION = version('davey')
 try:
     EJS_VERSION = version('yt-dlp-ejs')
@@ -104,6 +106,31 @@ class DiagnosticPCM(discord.FFmpegPCMAudio):
                     self._diagnostic_errors.close()
         finally:
             lock.release()
+
+
+class BufferedPCM(discord.AudioSource):
+    """One verified PCM frame plus the already-open radio decoder."""
+    def __init__(self, source, first_frame):
+        self.source = source
+        self.first_frame = first_frame
+        self.frames = 0
+        self.last_frame = None
+
+    def read(self):
+        if self.first_frame:
+            frame, self.first_frame = self.first_frame, None
+        else:
+            frame = self.source.read()
+        if frame:
+            self.frames += 1
+            self.last_frame = time.monotonic()
+        return frame
+
+    def is_opus(self):
+        return False
+
+    def cleanup(self):
+        self.source.cleanup()
 
 
 def parse(text):
@@ -295,6 +322,8 @@ class PlaylistSession:
 class GuildState:
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=QUEUE_MAX_SIZE))
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    request_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    manual_pending: int = 0
     voice: discord.VoiceClient | None = None
     worker: asyncio.Task | None = None
     generation: int = 0
@@ -302,9 +331,10 @@ class GuildState:
     playlist: PlaylistSession | None = None
     stage: str = 'ожидание'
     audio: DiagnosticPCM | None = None
+    radio: Radio = field(default_factory=Radio)
 
 
-class MusicBot(discord.Client):
+class MusicBot(DJMixin, discord.Client):
     def __init__(self):
         intents = discord.Intents.none()
         intents.guilds = True
@@ -314,6 +344,10 @@ class MusicBot(discord.Client):
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.states = {}
         self.channels = self.load_channels()
+        self.init_dj()
+
+    async def setup_hook(self):
+        self.dj_task(self.dj_watch())
 
     def load_channels(self):
         for path in channel_config_candidates():
@@ -346,6 +380,9 @@ class MusicBot(discord.Client):
         return isinstance(channel, discord.TextChannel) and channel.name.lower().endswith(CHANNEL_NAME_SUFFIX)
 
     def should_handle_channel(self, channel):
+        # _ms requests remain active even when lool configured another channel.
+        if self.is_auto_music_channel(channel):
+            return True
         configured = self.channels.get(channel.guild.id)
         if configured is not None:
             return channel.id == configured
@@ -371,6 +408,7 @@ class MusicBot(discord.Client):
         log.info('build=%s Connected as %s; default_channel=%s; channel_suffix=%s; configured_guilds=%s; discord=%s; yt_dlp=%s; ejs=%s; davey=%s',
                  BUILD, self.user, DEFAULT_CHANNEL_ID, CHANNEL_NAME_SUFFIX, len(self.channels),
                  discord.__version__, yt_dlp.version.__version__, EJS_VERSION, DAVEY_VERSION)
+        self.dj_task(self.dj_boot())
 
     def clear_queue(self, state):
         while not state.queue.empty():
@@ -388,6 +426,8 @@ class MusicBot(discord.Client):
         for item_query, title in state.playlist.items[start:start + amount]:
             state.queue.put_nowait((channel, item_query, title))
         state.playlist.offset += amount
+        if amount:
+            self.dj_invalidate(state)
         left = len(state.playlist.items) - state.playlist.offset
         return amount, left
 
@@ -416,6 +456,30 @@ class MusicBot(discord.Client):
         if message.author.bot or not message.guild:
             return
         text = message.content.strip()
+        if text.lower().startswith('lool'):
+            return await self._on_message(message)
+        is_dj = getattr(message.channel, 'id', None) == DJ_CHANNEL_ID
+        if not is_dj and not self.should_handle_channel(message.channel):
+            return
+        from dj import parse_dj
+        action, _ = parse(text)
+        manual = action == 'play' and not (is_dj and parse_dj(text))
+        if is_dj and not re.match(r'^поставь\s+', text, re.I):
+            manual = False
+        if not manual:
+            return await self._on_message(message)
+        state = self.state_for(message.guild.id)
+        state.manual_pending += 1
+        try:
+            async with state.request_lock:
+                await self._on_message(message)
+        finally:
+            state.manual_pending -= 1
+
+    async def _on_message(self, message):
+        if message.author.bot or not message.guild:
+            return
+        text = message.content.strip()
         if not text:
             return
 
@@ -424,11 +488,17 @@ class MusicBot(discord.Client):
             await self.configure_channel(message, parts)
             return
 
-        if not self.should_handle_channel(message.channel):
+        is_dj = getattr(message.channel, 'id', None) == DJ_CHANNEL_ID
+        if not is_dj and not self.should_handle_channel(message.channel):
+            return
+
+        if is_dj and await self.dj_command(message):
             return
 
         state = self.state_for(message.guild.id)
         action, query = parse(text)
+        if is_dj and action == 'play' and not re.match(r'^поставь\s+', text, re.I):
+            return
         if action == 'diagnostics':
             vc = message.guild.voice_client
             voice = getattr(message.guild.me, 'voice', None)
@@ -450,6 +520,7 @@ class MusicBot(discord.Client):
                            f'Говорить запрещено (suppress): {getattr(voice, "suppress", None)}')
             return
         log.info('request guild=%s action=%s', message.guild.id, action)
+        request_generation = state.generation
         playlist = None
         if action == 'play' and query and should_probe_playlist(query):
             probe_started = time.monotonic()
@@ -463,6 +534,9 @@ class MusicBot(discord.Client):
                          time.monotonic() - probe_started)
 
         async with state.lock:
+            if action == 'play' and request_generation != state.generation:
+                await self.say(message.channel, 'Запрос отменён остановкой или переключением воспроизведения.')
+                return
             member_voice = getattr(message.author, 'voice', None)
             target = member_voice.channel if member_voice else None
             if not isinstance(target, discord.VoiceChannel):
@@ -482,6 +556,11 @@ class MusicBot(discord.Client):
                 await self.say(message.channel, 'Сейчас: ' + (state.current or 'тишина') + '\nОчередь:\n' + ('\n'.join(upcoming[:15]) or 'пуста') + tail)
                 return
             if action == 'stop':
+                state.radio.enabled = False
+                self.dj_invalidate(state)
+                state.radio.forbidden.clear()
+                state.radio.seed = state.radio.direction = state.radio.discovery = ''
+                state.radio.mode = 'normal'
                 state.generation += 1
                 self.clear_queue(state)
                 state.current = None
@@ -535,34 +614,75 @@ class MusicBot(discord.Client):
                 await self.say(message.channel, f'Плейлист найден: {discord.utils.escape_markdown(state.playlist.title)}. Добавил {added} треков, осталось не загружено: {left}. Напиши «дальше», чтобы докинуть следующую порцию.')
                 return
             state.queue.put_nowait((message.channel, query, query))
+            # Manual requests can repeat freely and always precede the radio buffer.
+            self.dj_invalidate(state)
+            try:
+                await self.dj_db('request', message.guild.id, message.id, message.author.id, query)
+            except Exception:
+                log.exception('Could not save request seed; playback will continue')
             await self.say(message.channel, 'Добавлено: ' + discord.utils.escape_markdown(query))
 
     async def player(self, guild_id, state):
         while True:
-            channel, query, label = await state.queue.get()
+            automatic = False
+            ready = None
+            reason = 'Ручная заявка — приоритет перед радио.'
+            # Radio never occupies the manual queue. A new _ms request wins even
+            # while the next automatic track is being searched or prepared.
+            if not state.queue.empty():
+                channel, query, label = state.queue.get_nowait()
+            elif state.radio.enabled and not state.manual_pending:
+                self.dj_prefetch(guild_id, state)
+                if not state.radio.prepared or not self.listeners(state):
+                    await asyncio.sleep(0.1)
+                    continue
+                ready = state.radio.prepared
+                state.radio.prepared = None
+                if ready['revision'] != state.radio.revision:
+                    if ready.get('source'):
+                        ready['source'].cleanup()
+                    continue
+                channel = state.radio.channel
+                query = ready['info'].get('webpage_url') or ready['info']['title']
+                label = ready['info']['title']
+                reason = ready['reason']
+                automatic = True
+            else:
+                await asyncio.sleep(0.1)
+                continue
             version = state.generation
             vc = state.voice
             state.current = label
-            source = None
+            source = ready.get('source') if ready else None
             playback_id = f'{guild_id}-{time.monotonic_ns()}'
             started = time.monotonic()
             try:
                 state.stage = 'поиск аудио'
+                if ready and time.monotonic() - ready['at'] >= 600 and source:
+                    source.cleanup()
+                    source = None
                 log.info('extract_start id=%s kind=%s', playback_id, 'url' if is_url(query) else 'search')
-                info = await asyncio.to_thread(extract, query)
+                info = ready['info'] if ready and time.monotonic() - ready['at'] < 600 else await asyncio.to_thread(extract, query)
                 log.info('extract_done id=%s elapsed=%.2fs format=%s protocol=%s',
                          playback_id, time.monotonic() - started, info.get('format_id'), info.get('protocol'))
                 async with state.lock:
                     if version != state.generation or vc is not state.voice or not vc or not vc.is_connected():
                         continue
+                    if automatic:
+                        score = await self.dj_db('score', guild_id, track_key(info), state.radio.mode)
+                        recent = await self.dj_db('recent', guild_id)
+                        if (not state.queue.empty() or state.manual_pending or not state.radio.enabled or
+                                ready['revision'] != state.radio.revision or
+                                not radio_allowed(info, recent, score, state.radio.forbidden)):
+                            continue
                     done = asyncio.get_running_loop().create_future()
                     loop = asyncio.get_running_loop()
 
-                    def finish(error):
-                        if not done.done():
-                            done.set_result(error)
+                    def finish(error, future=done):
+                        if not future.done():
+                            future.set_result(error)
 
-                    source = DiagnosticPCM(
+                    source = source or DiagnosticPCM(
                         info['url'],
                         playback_id=playback_id,
                         before_options='-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -rw_timeout 15000000',
@@ -570,9 +690,17 @@ class MusicBot(discord.Client):
                     )
                     state.audio = source
                     state.stage = 'чтение аудиопотока'
-                    vc.play(source, after=lambda error: loop.call_soon_threadsafe(finish, error))
+                    vc.play(source, after=lambda error, callback=finish, event_loop=loop:
+                            event_loop.call_soon_threadsafe(callback, error))
                     source = None
                     state.current = info.get('title', label or query)
+                try:
+                    await self.dj_db('remember', guild_id, info, played=True)
+                    await self.dj_card(guild_id, state, info, automatic, reason)
+                except Exception:
+                    log.exception('DJ metadata/card failed; audio will continue')
+                if automatic:
+                    self.dj_prefetch(guild_id, state)
                 await self.say(channel, 'Играет: ' + discord.utils.escape_markdown(state.current or query))
                 error = await done
                 if error:
@@ -591,15 +719,28 @@ class MusicBot(discord.Client):
                 state.current = None
                 state.stage = 'ожидание'
                 state.audio = None
-                state.queue.task_done()
+                state.radio.current = None
+                state.radio.token = ''
+                if not automatic:
+                    state.queue.task_done()
 
     async def on_voice_state_update(self, member, before, after):
+        if self.user and member.id != self.user.id:
+            guild = getattr(member, 'guild', None)
+            state = self.states.get(guild.id) if guild else None
+            if (state and state.voice and before.channel != after.channel and
+                    state.voice.channel in (before.channel, after.channel)):
+                self.dj_invalidate(state)
+                await self.dj_empty_check(state)
+            return
         if member.id != self.user.id or not before.channel or after.channel is not None:
             return
         state = self.states.get(before.channel.guild.id)
         if not state:
             return
         state.generation += 1
+        state.radio.enabled = False
+        self.dj_invalidate(state)
         self.clear_queue(state)
         if state.voice:
             state.voice.stop()
@@ -607,12 +748,20 @@ class MusicBot(discord.Client):
 
     async def close(self):
         for state in self.states.values():
+            state.radio.enabled = False
+            self.dj_invalidate(state)
+        for task in list(self.dj_jobs):
+            task.cancel()
+        await asyncio.gather(*list(self.dj_jobs), return_exceptions=True)
+        for state in self.states.values():
             if state.worker:
                 state.worker.cancel()
         for vc in self.voice_clients:
             await vc.disconnect(force=True)
         await asyncio.gather(*(state.worker for state in self.states.values() if state.worker), return_exceptions=True)
         await super().close()
+        if self._dj_store is not None:
+            self._dj_store.close()
 
 
 if __name__ == '__main__':
