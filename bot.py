@@ -8,9 +8,9 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import discord
 import yt_dlp
@@ -24,8 +24,12 @@ PLAYLIST_BATCH_SIZE = max(1, min(int(os.getenv('PLAYLIST_BATCH_SIZE', '25')), 50
 PLAYLIST_MAX_ITEMS = max(PLAYLIST_BATCH_SIZE, int(os.getenv('PLAYLIST_MAX_ITEMS', '300')))
 QUEUE_MAX_SIZE = 50
 log = logging.getLogger('music')
-BUILD = 'pcm-dave016-20261115'
+BUILD = 'pcm-youtube-20261211'
 DAVEY_VERSION = version('davey')
+try:
+    EJS_VERSION = version('yt-dlp-ejs')
+except PackageNotFoundError:
+    EJS_VERSION = 'не установлен'
 
 
 def safe_diagnostic(text):
@@ -127,6 +131,22 @@ def is_url(text):
     except ValueError:
         return False
     return parsed.scheme in {'http', 'https'} and bool(parsed.netloc)
+
+
+def should_probe_playlist(query):
+    if not is_url(query):
+        return False
+    parsed = urlparse(query)
+    if 'list' in parse_qs(parsed.query, keep_blank_values=True):
+        return True
+    host = (parsed.hostname or '').lower()
+    if host in {'youtu.be', 'www.youtu.be'} and parsed.path.strip('/'):
+        return False
+    if host in {'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com'}:
+        if parsed.path == '/watch' or parsed.path.startswith(('/shorts/', '/live/', '/embed/', '/v/')):
+            return False
+    # Keep playlists/collections from other sites and YouTube channels working.
+    return True
 
 
 def ydl_options(**extra):
@@ -292,9 +312,9 @@ class MusicBot(discord.Client):
             log.warning('Could not send status message')
 
     async def on_ready(self):
-        log.info('build=%s Connected as %s; default_channel=%s; channel_suffix=%s; configured_guilds=%s; discord=%s; yt_dlp=%s; davey=%s',
+        log.info('build=%s Connected as %s; default_channel=%s; channel_suffix=%s; configured_guilds=%s; discord=%s; yt_dlp=%s; ejs=%s; davey=%s',
                  BUILD, self.user, DEFAULT_CHANNEL_ID, CHANNEL_NAME_SUFFIX, len(self.channels),
-                 discord.__version__, yt_dlp.version.__version__, DAVEY_VERSION)
+                 discord.__version__, yt_dlp.version.__version__, EJS_VERSION, DAVEY_VERSION)
 
     def clear_queue(self, state):
         while not state.queue.empty():
@@ -362,6 +382,7 @@ class MusicBot(discord.Client):
             stage = 'аудиокадры получены' if frames else state.stage
             await self.say(message.channel, f'Версия: {BUILD}\n'
                            f'discord.py: {discord.__version__}; davey: {DAVEY_VERSION}\n'
+                           f'yt-dlp: {yt_dlp.version.__version__}; ejs: {EJS_VERSION}\n'
                            f'Этап: {stage}\n'
                            f'Голос подключён: {bool(vc and vc.is_connected())}\n'
                            f'Плеер запущен: {bool(vc and vc.is_playing())}\n'
@@ -374,7 +395,7 @@ class MusicBot(discord.Client):
             return
         log.info('request guild=%s action=%s', message.guild.id, action)
         playlist = None
-        if action == 'play' and query and is_url(query):
+        if action == 'play' and query and should_probe_playlist(query):
             probe_started = time.monotonic()
             log.info('playlist_probe_start guild=%s', message.guild.id)
             try:
