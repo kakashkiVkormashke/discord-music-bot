@@ -1,4 +1,7 @@
 import asyncio
+import atexit
+import contextlib
+import http.cookiejar
 import json
 import logging
 import os
@@ -7,6 +10,7 @@ import shutil
 import tempfile
 import threading
 import time
+import warnings
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -24,8 +28,10 @@ PLAYLIST_BATCH_SIZE = max(1, min(int(os.getenv('PLAYLIST_BATCH_SIZE', '25')), 50
 PLAYLIST_MAX_ITEMS = max(PLAYLIST_BATCH_SIZE, int(os.getenv('PLAYLIST_MAX_ITEMS', '300')))
 QUEUE_MAX_SIZE = 50
 log = logging.getLogger('music')
-BUILD = 'pcm-youtube-20261211'
+BUILD = 'pcm-auth-search-20261211'
 DAVEY_VERSION = version('davey')
+_COOKIE_LOCK = threading.RLock()
+_COOKIE_CACHE = {}
 try:
     EJS_VERSION = version('yt-dlp-ejs')
 except PackageNotFoundError:
@@ -157,22 +163,154 @@ def ydl_options(**extra):
         'extractor_retries': 2,
         'js_runtimes': {'deno': {}},
     }
+    cookies = youtube_cookiefile()
+    if cookies:
+        options['cookiefile'] = cookies
     options.update(extra)
     return options
 
 
-def extract(query):
-    if is_url(query):
-        target = query
-    else:
-        target = 'ytsearch1:' + query
-    with yt_dlp.YoutubeDL(ydl_options(format='bestaudio/best', noplaylist=True)) as ydl:
+class UserMediaError(ValueError):
+    """A message that can be shown directly to the requester."""
+
+
+def cleanup_youtube_cookies():
+    with _COOKIE_LOCK:
+        path = _COOKIE_CACHE.pop('path', None)
+        if path:
+            with contextlib.suppress(OSError):
+                Path(path).unlink()
+        _COOKIE_CACHE.clear()
+
+
+atexit.register(cleanup_youtube_cookies)
+
+
+def youtube_cookiefile():
+    configured = os.getenv('YTDLP_COOKIES_FILE', '').strip()
+    if not configured:
+        return None
+    with _COOKIE_LOCK:
+        try:
+            source = Path(configured)
+            stat = source.stat()
+            stamp = (str(source.resolve()), stat.st_mtime_ns, stat.st_size)
+            cached = _COOKIE_CACHE.get('path')
+            if _COOKIE_CACHE.get('stamp') == stamp and cached and Path(cached).is_file():
+                return cached
+            if stat.st_size > 1_000_000:
+                raise ValueError('oversized cookie file')
+            text = source.read_text(encoding='utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
+            if not text.splitlines() or text.splitlines()[0].strip() not in {
+                '# Netscape HTTP Cookie File', '# HTTP Cookie File',
+            }:
+                raise ValueError('invalid cookie format')
+            rows = [line for line in text.splitlines()
+                    if line and (not line.startswith('#') or line.startswith('#HttpOnly_'))]
+            if not rows or any(len(row.split('\t')) != 7 for row in rows):
+                raise ValueError('invalid cookie rows')
+        except (OSError, UnicodeError, ValueError):
+            raise UserMediaError('Не удалось прочитать cookies YouTube. Проверь YTDLP_COOKIES_FILE '
+                                 'и формат Netscape cookies.txt на хостинге.') from None
+        # Uploads may be read-only for the bot. Let yt-dlp update a private runtime copy.
+        try:
+            fd, temporary = tempfile.mkstemp(prefix='discord-youtube-', suffix='.txt')
+        except OSError:
+            raise UserMediaError('Не удалось создать рабочую копию cookies во временной папке хостинга.') from None
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as file:
+                file.write(text)
+            # Validate silently: the cookie parser can include a malformed secret row in a warning.
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                http.cookiejar.MozillaCookieJar(temporary).load(ignore_discard=True, ignore_expires=True)
+        except (OSError, ValueError, AssertionError, http.cookiejar.LoadError):
+            with contextlib.suppress(OSError):
+                Path(temporary).unlink()
+            raise UserMediaError('Файл cookies повреждён или имеет неверный формат Netscape. '
+                                 'Экспортируй cookies YouTube заново.') from None
+        except BaseException:
+            with contextlib.suppress(OSError):
+                Path(temporary).unlink()
+            raise
+        cleanup_youtube_cookies()
+        _COOKIE_CACHE.update(stamp=stamp, path=temporary)
+        return temporary
+
+
+@contextlib.contextmanager
+def media_ydl(**extra):
+    # Multiple guilds must not overwrite the shared cookie jar concurrently.
+    guard = _COOKIE_LOCK if os.getenv('YTDLP_COOKIES_FILE', '').strip() else contextlib.nullcontext()
+    with guard:
+        with yt_dlp.YoutubeDL(ydl_options(**extra)) as ydl:
+            yield ydl
+
+
+def unavailable_result(error):
+    text = str(error).lower()
+    return any(phrase in text for phrase in (
+        'confirm your age', 'age-restricted', 'age restricted',
+        'this video is not available', 'video unavailable', 'private video',
+        'video has been removed', 'not made this video available in your country',
+    ))
+
+
+def extract_target(target):
+    with media_ydl(format='bestaudio/best', noplaylist=True) as ydl:
         info = ydl.extract_info(target, download=False)
         if info and 'entries' in info:
             info = next((entry for entry in info['entries'] if entry), None)
         if not info or not info.get('url'):
             raise ValueError('Ничего не найдено. Попробуй другое название или ссылку.')
         return info
+
+
+def search_alternatives(query):
+    with media_ydl(extract_flat=True, noplaylist=True, playlistend=3) as ydl:
+        info = ydl.extract_info('ytsearch3:' + query, download=False)
+        return [entry for entry in ((info or {}).get('entries') or []) if entry][:3]
+
+
+def extract(query):
+    direct = is_url(query)
+    target = query if direct else 'ytsearch1:' + query
+    try:
+        return extract_target(target)
+    except yt_dlp.utils.DownloadError as error:
+        if not unavailable_result(error):
+            raise
+        if direct:
+            if any(word in str(error).lower() for word in ('confirm your age', 'age-restricted', 'age restricted')):
+                raise UserMediaError('Этот ролик требует входа в аккаунт YouTube с подтверждённым возрастом. '
+                                     'Напиши название трека — попробую другую доступную версию.') from error
+            raise UserMediaError('Этот ролик недоступен. Напиши название трека для поиска другой версии.') from error
+        match = re.search(r'\[youtube\]\s+([A-Za-z0-9_-]+):', str(error))
+        failed_id = match.group(1) if match else None
+    candidates = search_alternatives(query)
+    seen = set()
+    attempts = 0
+    for index, entry in enumerate(candidates):
+        if (failed_id is not None and entry.get('id') == failed_id) or (failed_id is None and index == 0):
+            continue
+        candidate = entry_to_query(entry)
+        if not candidate or not is_url(candidate) or candidate in seen:
+            continue
+        seen.add(candidate)
+        if entry.get('availability') in {'private', 'premium_only', 'subscriber_only'}:
+            continue
+        attempts += 1
+        try:
+            result = extract_target(candidate)
+            log.info('search_alternative_selected attempt=%s', attempts)
+            return result
+        except yt_dlp.utils.DownloadError as error:
+            if not unavailable_result(error):
+                raise
+        if attempts >= 2:
+            break
+    raise UserMediaError('Первые результаты поиска недоступны без авторизации. '
+                         'Уточни исполнителя или пришли ссылку на другую версию трека.')
 
 
 def entry_to_query(entry):
@@ -195,7 +333,7 @@ def entry_to_query(entry):
 def extract_playlist(query):
     if not is_url(query):
         return None
-    with yt_dlp.YoutubeDL(ydl_options(extract_flat=True, noplaylist=False, playlistend=PLAYLIST_MAX_ITEMS)) as ydl:
+    with media_ydl(extract_flat=True, noplaylist=False, playlistend=PLAYLIST_MAX_ITEMS) as ydl:
         info = ydl.extract_info(query, download=False)
     entries = [entry for entry in (info or {}).get('entries') or [] if entry]
     if not entries:
@@ -383,6 +521,7 @@ class MusicBot(discord.Client):
             await self.say(message.channel, f'Версия: {BUILD}\n'
                            f'discord.py: {discord.__version__}; davey: {DAVEY_VERSION}\n'
                            f'yt-dlp: {yt_dlp.version.__version__}; ejs: {EJS_VERSION}\n'
+                           f'Cookies YouTube настроены: {bool(os.getenv("YTDLP_COOKIES_FILE", "").strip())}\n'
                            f'Этап: {stage}\n'
                            f'Голос подключён: {bool(vc and vc.is_connected())}\n'
                            f'Плеер запущен: {bool(vc and vc.is_playing())}\n'
@@ -527,7 +666,8 @@ class MusicBot(discord.Client):
             except Exception as error:
                 log.warning('Playback failed id=%s: %s: %s', playback_id, type(error).__name__, safe_diagnostic(error))
                 if version == state.generation:
-                    await self.say(channel, 'Не удалось воспроизвести запрос. Попробуй другое название или ссылку; если повторяется — проверь журнал сервера и обнови yt-dlp.')
+                    await self.say(channel, str(error) if isinstance(error, UserMediaError) else
+                                   'Не удалось воспроизвести запрос. Попробуй другое название или ссылку; если повторяется — проверь журнал сервера и обнови yt-dlp.')
             finally:
                 if source:
                     source.cleanup()
