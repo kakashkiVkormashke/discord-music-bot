@@ -505,3 +505,44 @@ async def test_cancelled_search_keeps_only_one_ytdlp_thread(client):
     release.set()
     assert await asyncio.wait_for(second,3) == 2
     await client.close()
+
+
+async def test_rating_gradually_changes_probability_not_only_block_threshold(client,monkeypatch):
+    import random
+    member,target,voice,guild,channel = voice_fixture()
+    state = bot.GuildState(voice=voice)
+    state.radio.enabled = True
+    low, high = track('low',title='Low'),track('high',title='High')
+    for n in range(4):
+        await client.dj_db('rate',1,low,'normal',7,str(n),-1)
+    assert await client.dj_db('score',1,'low','normal') == 1
+    monkeypatch.setattr(dj,'search_radio',lambda _: [low,high])
+    rng = random.Random(42)
+    monkeypatch.setattr(dj.random,'choices',rng.choices)
+    choices = []
+    for _ in range(60):
+        state.radio.candidates.clear()
+        item = await client.dj_next(1,state)
+        choices.append(item['candidate']['id'])
+    assert choices.count('high') > 40
+    assert choices.count('low') > 0
+    await client.close()
+
+
+async def test_next_listener_gets_their_own_candidate_pool(client,monkeypatch):
+    member,target,voice,guild,channel = voice_fixture()
+    target.members.append(SimpleNamespace(id=8,bot=False,display_name='Second'))
+    state = bot.GuildState(voice=voice)
+    state.radio.enabled = True
+    await client.dj_db('request',1,1,7,'First artist')
+    await client.dj_db('request',1,2,8,'Second artist')
+    queries = []
+    def search(query):
+        queries.append(query)
+        return [track('one',title='One'),track('two',title='Two')]
+    monkeypatch.setattr(dj,'search_radio',search)
+    await client.dj_next(1,state)
+    await client.dj_next(1,state)
+    assert 'First artist' in queries[0]
+    assert 'Second artist' in queries[1]
+    await client.close()

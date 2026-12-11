@@ -49,6 +49,7 @@ class Radio:
     discovery: str = ''
     seed: str = ''
     listener_turn: int = 0
+    candidate_owner: int | None = None
     empty_since: float | None = None
     empty_paused: bool = False
     retry_after: float = 0
@@ -383,6 +384,9 @@ class DJMixin:
         members = self.listeners(state)
         member = members[radio.listener_turn % len(members)]
         radio.listener_turn += 1
+        if radio.candidate_owner != member.id:
+            radio.candidates.clear()
+            radio.candidate_owner = member.id
         mode = radio.mode
         preferred_user = radio.last_requester if radio.seed == 'по моим лайкам' else member.id
         if preferred_user not in {m.id for m in members}:
@@ -419,15 +423,23 @@ class DJMixin:
                          if base else random.choice(STARTER_QUERIES[mode]) + ' песня')
                 radio.candidates.extend(await self.dj_io(search_radio, query))
         recent = await self.dj_db('recent', guild_id)
+        eligible = []
+        weights = []
         while radio.candidates:
             info = radio.candidates.popleft()
             score = await self.dj_db('score', guild_id, track_key(info), mode)
             if revision != radio.revision or not radio.enabled:
                 return None
             if radio_allowed(info, recent, score, radio.forbidden):
-                return {'candidate': info, 'reason': f'{MODES[mode]}; подборка для {member.display_name}. '
-                        + ('Песня из оценённых/отмеченных.' if seeds else 'Старт по музыкальным заявкам сервера.'),
-                        'revision': revision}
+                eligible.append(info)
+                weights.append(score)
+        if eligible:
+            chosen = random.choices(range(len(eligible)), weights=weights, k=1)[0]
+            info = eligible.pop(chosen)
+            radio.candidates.extend(eligible)
+            return {'candidate': info, 'reason': f'{MODES[mode]}; подборка для {member.display_name}. '
+                    + ('База: оценки и отмеченные коллекции.' if seeds else 'База: музыкальные заявки или стартовая подборка.'),
+                    'revision': revision}
         radio.retry_after = time.monotonic() + 30
         if radio.channel:
             await self.say(radio.channel, 'Пока нет подходящего трека до 5 минут без повторов. '
