@@ -26,7 +26,7 @@ PLAYLIST_BATCH_SIZE = max(1, min(int(os.getenv('PLAYLIST_BATCH_SIZE', '25')), 50
 PLAYLIST_MAX_ITEMS = max(PLAYLIST_BATCH_SIZE, int(os.getenv('PLAYLIST_MAX_ITEMS', '300')))
 QUEUE_MAX_SIZE = 50
 log = logging.getLogger('music')
-BUILD = 'pcm-dj-20261212'
+BUILD = 'pcm-dj-search-clean-20261212'
 DAVEY_VERSION = version('davey')
 try:
     EJS_VERSION = version('yt-dlp-ejs')
@@ -400,7 +400,10 @@ class MusicBot(DJMixin, discord.Client):
 
     async def say(self, channel, text):
         try:
-            await channel.send(text[:1900])
+            if getattr(channel, 'id', None) == DJ_CHANNEL_ID:
+                await self.dj_status(channel, text)
+            else:
+                await channel.send(text[:1900])
         except discord.HTTPException:
             log.warning('Could not send status message')
 
@@ -701,7 +704,8 @@ class MusicBot(DJMixin, discord.Client):
                     log.exception('DJ metadata/card failed; audio will continue')
                 if automatic:
                     self.dj_prefetch(guild_id, state)
-                await self.say(channel, 'Играет: ' + discord.utils.escape_markdown(state.current or query))
+                if getattr(channel, 'id', None) != DJ_CHANNEL_ID:
+                    await self.say(channel, 'Играет: ' + discord.utils.escape_markdown(state.current or query))
                 error = await done
                 if error:
                     log.warning('audio_error id=%s: %s', playback_id, safe_diagnostic(error))

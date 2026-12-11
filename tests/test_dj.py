@@ -546,3 +546,82 @@ async def test_next_listener_gets_their_own_candidate_pool(client,monkeypatch):
     assert 'First artist' in queries[0]
     assert 'Second artist' in queries[1]
     await client.close()
+
+
+async def test_empty_first_search_immediately_expands_without_waiting(client,monkeypatch):
+    member,target,voice,guild,channel = voice_fixture()
+    state = bot.GuildState(voice=voice)
+    state.radio.enabled = True
+    state.radio.channel = channel
+    client.say = AsyncMock()
+    search = Mock(side_effect=[[track(duration=3600)], [track()]])
+    monkeypatch.setattr(dj,'search_radio',search)
+    item = await client.dj_next(1,state)
+    assert item['candidate']['duration'] == 180
+    assert search.call_count == 2
+    assert state.radio.retry_after == 0
+    client.say.assert_not_called()
+    await client.close()
+
+
+async def test_unplayable_search_is_bounded_and_reports_once(client,monkeypatch):
+    member,target,voice,guild,channel = voice_fixture()
+    state = bot.GuildState(voice=voice)
+    state.radio.enabled = True
+    state.radio.channel = channel
+    state.radio.seed = 'Artist'
+    client.say = AsyncMock()
+    search = Mock(return_value=[track(duration=3600)])
+    monkeypatch.setattr(dj,'search_radio',search)
+    assert await client.dj_next(1,state) is None
+    assert search.call_count == 3
+    assert all('Artist' in call.args[0] for call in search.call_args_list)
+    client.say.assert_awaited_once()
+    assert state.radio.retry_after > time.monotonic()
+    await client.close()
+
+
+async def test_favorites_only_does_not_invent_unliked_tracks(client,monkeypatch):
+    member,target,voice,guild,channel = voice_fixture()
+    state = bot.GuildState(voice=voice)
+    state.radio.enabled = True
+    state.radio.channel = channel
+    state.radio.seed = 'по лайкам'
+    client.say = AsyncMock()
+    search = Mock(side_effect=AssertionError('Favorites cannot silently become general radio'))
+    monkeypatch.setattr(dj,'search_radio',search)
+    assert await client.dj_next(1,state) is None
+    assert 'коллекции' in client.say.await_args.args[1]
+    search.assert_not_called()
+    await client.close()
+
+
+async def test_dj_status_deletes_previous_before_sending_new(client):
+    old = SimpleNamespace(delete=AsyncMock())
+    new = SimpleNamespace(delete=AsyncMock())
+    async def send(text):
+        old.delete.assert_awaited_once()
+        return new
+    channel = SimpleNamespace(id=dj.DJ_CHANNEL_ID,send=send)
+    client.dj_status_message = old
+    await client.say(channel,'new status')
+    assert client.dj_status_message is new
+    await client.close()
+
+
+async def test_history_cleanup_deletes_only_own_messages_except_panel(client):
+    client._connection.user = SimpleNamespace(id=777)
+    await client.dj_db('panel',1,dj.DJ_CHANNEL_ID,1)
+    panel = SimpleNamespace(id=1,author=SimpleNamespace(id=777),delete=AsyncMock())
+    old = SimpleNamespace(id=2,author=SimpleNamespace(id=777),delete=AsyncMock())
+    participant = SimpleNamespace(id=3,author=SimpleNamespace(id=7),delete=AsyncMock())
+    another_bot = SimpleNamespace(id=4,author=SimpleNamespace(id=888),delete=AsyncMock())
+    async def history(**kwargs):
+        for message in [panel,old,participant,another_bot]:
+            yield message
+    channel = SimpleNamespace(guild=SimpleNamespace(id=1),history=history)
+    await client.dj_clean_history(channel)
+    old.delete.assert_awaited_once()
+    for message in [panel,participant,another_bot]:
+        message.delete.assert_not_called()
+    await client.close()

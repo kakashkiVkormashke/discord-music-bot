@@ -143,6 +143,38 @@ class DJMixin:
         self.dj_jobs = set()
         self.dj_booted = False
         self.dj_io_gate = asyncio.Semaphore(1)
+        self.dj_post_lock = asyncio.Lock()
+        self.dj_status_message = None
+
+    async def dj_delete(self, message):
+        if message is not None:
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                log.debug('Could not delete an old DJ message')
+
+    async def dj_status(self, channel, text):
+        async with self.dj_post_lock:
+            await self.dj_delete(self.dj_status_message)
+            self.dj_status_message = None
+            self.dj_status_message = await channel.send(text[:1900])
+
+    async def dj_clean_history(self, channel):
+        panel = await self.dj_db('panel', channel.guild.id)
+        if not self.user or not panel:
+            return
+        try:
+            async for message in channel.history(limit=200):
+                protected = {panel[1]}
+                if self.dj_status_message is not None:
+                    protected.add(self.dj_status_message.id)
+                for state in self.states.values():
+                    if state.radio.card is not None:
+                        protected.add(state.radio.card.id)
+                if message.author.id == self.user.id and message.id not in protected:
+                    await self.dj_delete(message)
+        except discord.HTTPException:
+            log.warning('Cannot clean old DJ messages; check Read Message History')
 
     async def dj_io(self, function, *args):
         # A cancelled mode/search must not leave many concurrent yt-dlp threads.
@@ -184,6 +216,7 @@ class DJMixin:
             return
         try:
             await self.dj_panel(channel)
+            await self.dj_clean_history(channel)
             if not await self.dj_db('queries', channel.guild.id):
                 for source in channel.guild.text_channels:
                     if not self.should_handle_channel(source) or source.id == DJ_CHANNEL_ID:
@@ -395,6 +428,7 @@ class DJMixin:
             preferred_user = None
         seeds = await self.dj_db('seeds', guild_id, preferred_user, mode)
         known_only = radio.discovery in {'только знакомое', 'только любимое'} or radio.seed in {'по лайкам','по моим лайкам'}
+        base = query = ''
         if not radio.candidates:
             probability = 0.15 if radio.discovery in {'больше нового','добавь нового'} else (0.8 if radio.discovery == 'больше знакомого' else 0.5)
             if seeds and (known_only or random.random() < probability):
@@ -422,28 +456,46 @@ class DJMixin:
                 query = (' '.join(filter(None, [base, radio.direction or MODE_QUERIES[mode]]))
                          if base else random.choice(STARTER_QUERIES[mode]) + ' песня')
                 radio.candidates.extend(await self.dj_io(search_radio, query))
-        recent = await self.dj_db('recent', guild_id)
-        eligible = []
-        weights = []
-        while radio.candidates:
-            info = radio.candidates.popleft()
-            score = await self.dj_db('score', guild_id, track_key(info), mode)
-            if revision != radio.revision or not radio.enabled:
-                return None
-            if radio_allowed(info, recent, score, radio.forbidden):
-                eligible.append(info)
-                weights.append(score)
-        if eligible:
-            chosen = random.choices(range(len(eligible)), weights=weights, k=1)[0]
-            info = eligible.pop(chosen)
-            radio.candidates.extend(eligible)
-            return {'candidate': info, 'reason': f'{MODES[mode]}; подборка для {member.display_name}. '
-                    + ('База: оценки и отмеченные коллекции.' if seeds else 'База: музыкальные заявки или стартовая подборка.'),
-                    'revision': revision}
+        fallbacks = []
+        if not base and radio.seed and radio.seed not in {'по лайкам','по моим лайкам'}:
+            base = radio.seed
+        if base:
+            fallbacks.append(base + ' песня')
+        if radio.seed and radio.seed not in {'по лайкам','по моим лайкам'}:
+            fallbacks.append(base + ' audio')
+        else:
+            fallbacks.extend(seed + ' песня' for seed in random.sample(STARTER_QUERIES[mode], 2))
+        fallbacks = list(dict.fromkeys(q for q in fallbacks if q != query))[:2]
+        for attempt in range(1 + (0 if known_only else len(fallbacks))):
+            if attempt:
+                radio.candidates.extend(await self.dj_io(search_radio, fallbacks[attempt - 1]))
+            recent = await self.dj_db('recent', guild_id)
+            eligible, weights = [], []
+            checked = len(radio.candidates)
+            while radio.candidates:
+                info = radio.candidates.popleft()
+                score = await self.dj_db('score', guild_id, track_key(info), mode)
+                if revision != radio.revision or not radio.enabled:
+                    return None
+                if radio_allowed(info, recent, score, radio.forbidden):
+                    eligible.append(info)
+                    weights.append(score)
+            log.info('radio_candidates guild=%s mode=%s pass=%s checked=%s eligible=%s',
+                     guild_id, mode, attempt + 1, checked, len(eligible))
+            if eligible:
+                chosen = random.choices(range(len(eligible)), weights=weights, k=1)[0]
+                info = eligible.pop(chosen)
+                radio.candidates.extend(eligible)
+                return {'candidate': info, 'reason': f'{MODES[mode]}; подборка для {member.display_name}. '
+                        + ('База: оценки и отмеченные коллекции.' if seeds else 'База: музыкальные заявки или стартовая подборка.'),
+                        'revision': revision}
         radio.retry_after = time.monotonic() + 30
         if radio.channel:
-            await self.say(radio.channel, 'Пока нет подходящего трека до 5 минут без повторов. '
-                           'Можно сменить режим или заказать песню; радио попробует снова через 30 секунд.')
+            text = ('В этой коллекции пока нет доступных песен без повторов. Нажми «Радио» '
+                    'для общей подборки или оцени новые песни.' if known_only else
+                    'Радио включено, но три варианта поиска не дали доступной песни до 5 минут без повторов. '
+                    'Попробую снова через 30 секунд; можно сменить режим или заказать трек.')
+            await self.say(radio.channel, text)
         return None
 
     def dj_prefetch(self, guild_id, state):
@@ -529,7 +581,12 @@ class DJMixin:
         duration = info.get('duration')
         embed.add_field(name='Длительность', value=f'{int(duration)//60}:{int(duration)%60:02}' if duration else 'неизвестна')
         try:
-            radio.card = await channel.send(embed=embed, view=Controls(self, guild_id, radio.token))
+            async with self.dj_post_lock:
+                await self.dj_delete(radio.card)
+                radio.card = None
+                await self.dj_delete(self.dj_status_message)
+                self.dj_status_message = None
+                radio.card = await channel.send(embed=embed, view=Controls(self, guild_id, radio.token))
         except discord.HTTPException:
             log.warning('Could not send DJ track card')
 
