@@ -21,6 +21,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t music-dj-check .
+      - name: Generate and speak a Russian reply offline
+        run: docker run --rm --network none --user bot --cpus=2 --memory=2g --entrypoint python music-dj-check tools/smoke_chat.py
       - name: Mounted data directory is writable after dropping privileges
         run: |
           mkdir -p "$RUNNER_TEMP/dj-data"

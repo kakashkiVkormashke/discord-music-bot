@@ -280,6 +280,8 @@ class DJMixin:
                    'Режим выбирается ниже. Заказы из `_ms` всегда раньше радио.\n'
                    'Здесь: «радио», «поставь название/ссылку», «дальше», «пауза», «стоп».\n'
                    'До 5 минут — только автоподбор. Для ручных заказов лимита нет.')
+        if self.chat.available:
+            content += '\n💬 «Музон, как дела?» · «Музон, голос выкл» · «Музон, голос вкл»'
         if previous and previous[0] == channel.id:
             try:
                 message = await channel.fetch_message(previous[1])
@@ -675,6 +677,8 @@ class DJMixin:
                 await self.dj_delete(self.dj_status_message)
                 self.dj_status_message = None
                 radio.card = await channel.send(embed=embed, view=Controls(self, guild_id, radio.token, station=bool(info.get('station'))))
+            if channel.id == DJ_CHANNEL_ID:
+                self.chat.maybe_comment(self, state, info, radio.card, embed)
         except discord.HTTPException:
             log.warning('Could not send DJ track card')
 

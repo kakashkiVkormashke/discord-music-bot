@@ -20,7 +20,8 @@ load_dotenv()
 from dj import DJMixin, Radio, DJ_CHANNEL_ID, radio_allowed
 from dj_store import track_key
 from stations import STATIONS, station_info
-from radio_audio import RadioMixer
+from radio_audio import RadioMixer, SpokenMusic
+from local_chat import DJChat, addressed
 DEFAULT_CHANNEL_ID = int(os.getenv('TEXT_CHANNEL_ID', '1429229290540503061'))
 CHANNEL_CONFIG_PATH = Path(os.getenv('CHANNEL_CONFIG_PATH', 'channels.json'))
 CHANNEL_NAME_SUFFIX = os.getenv('CHANNEL_NAME_SUFFIX', '_ms').strip().lower() or '_ms'
@@ -28,7 +29,7 @@ PLAYLIST_BATCH_SIZE = max(1, min(int(os.getenv('PLAYLIST_BATCH_SIZE', '25')), 50
 PLAYLIST_MAX_ITEMS = max(PLAYLIST_BATCH_SIZE, int(os.getenv('PLAYLIST_MAX_ITEMS', '300')))
 QUEUE_MAX_SIZE = 50
 log = logging.getLogger('music')
-BUILD = 'pcm-dj-stations-20261212'
+BUILD = 'pcm-dj-chat-20261212'
 DAVEY_VERSION = version('davey')
 try:
     EJS_VERSION = version('yt-dlp-ejs')
@@ -333,6 +334,7 @@ class GuildState:
     playlist: PlaylistSession | None = None
     stage: str = 'ожидание'
     audio: DiagnosticPCM | None = None
+    overlay: SpokenMusic | None = None
     radio: Radio = field(default_factory=Radio)
 
 
@@ -347,6 +349,7 @@ class MusicBot(DJMixin, discord.Client):
         self.states = {}
         self.channels = self.load_channels()
         self.init_dj()
+        self.chat = DJChat()
 
     async def setup_hook(self):
         self.dj_task(self.dj_watch())
@@ -413,6 +416,7 @@ class MusicBot(DJMixin, discord.Client):
         log.info('build=%s Connected as %s; default_channel=%s; channel_suffix=%s; configured_guilds=%s; discord=%s; yt_dlp=%s; ejs=%s; davey=%s',
                  BUILD, self.user, DEFAULT_CHANNEL_ID, CHANNEL_NAME_SUFFIX, len(self.channels),
                  discord.__version__, yt_dlp.version.__version__, EJS_VERSION, DAVEY_VERSION)
+        log.info('Local chat available=%s', self.chat.available)
         self.dj_task(self.dj_boot())
 
     def clear_queue(self, state):
@@ -466,6 +470,10 @@ class MusicBot(DJMixin, discord.Client):
         is_dj = getattr(message.channel, 'id', None) == DJ_CHANNEL_ID
         if not is_dj and not self.should_handle_channel(message.channel):
             return
+        if is_dj and self.chat.enabled:
+            question = addressed(text, getattr(self.user, 'id', 0))
+            if question is not None:
+                return await self.chat.reply(self, message, question)
         from dj import parse_dj
         action, _ = parse(text)
         manual = action == 'play' and not (is_dj and parse_dj(text))
@@ -517,6 +525,8 @@ class MusicBot(DJMixin, discord.Client):
             age = time.monotonic() - audio.last_frame if audio and audio.last_frame else None
             stage = 'аудиокадры получены' if frames else state.stage
             await self.say(message.channel, f'Версия: {BUILD}\n'
+                           f'Музон: {"готов" if self.chat.available else "недоступен"}, '
+                           f'голос: {"вкл" if self.chat.speaking else "выкл"}\n'
                            f'discord.py: {discord.__version__}; davey: {DAVEY_VERSION}\n'
                            f'yt-dlp: {yt_dlp.version.__version__}; ejs: {EJS_VERSION}\n'
                            f'Этап: {stage}\n'
@@ -633,6 +643,13 @@ class MusicBot(DJMixin, discord.Client):
                 log.exception('Could not save request seed; playback will continue')
             await self.say(message.channel, 'Добавлено: ' + discord.utils.escape_markdown(query))
 
+    def playable(self, guild_id, state, source):
+        channel = self.get_channel(DJ_CHANNEL_ID)
+        if self.chat.enabled and channel and channel.guild.id == guild_id:
+            state.overlay = SpokenMusic(source)
+            return state.overlay
+        return source
+
     async def player(self, guild_id, state):
         while True:
             automatic = False
@@ -741,10 +758,10 @@ class MusicBot(DJMixin, discord.Client):
                             mixer.set_future(done)
                             state.radio.mixer = mixer
                             state.audio = mixer
-                            vc.play(mixer, after=mixer.audio_finished)
+                            vc.play(self.playable(guild_id, state, mixer), after=mixer.audio_finished)
                         else:
                             state.audio = source
-                            vc.play(source, after=lambda error, callback=finish, event_loop=loop:
+                            vc.play(self.playable(guild_id, state, source), after=lambda error, callback=finish, event_loop=loop:
                                     event_loop.call_soon_threadsafe(callback, error))
                     state.stage = 'чтение аудиопотока'
                     source = None
@@ -777,6 +794,10 @@ class MusicBot(DJMixin, discord.Client):
                 state.current = None
                 state.stage = 'ожидание'
                 state.audio = None
+                if state.overlay:
+                    state.overlay.clear()
+                    if not state.radio.transition:
+                        state.overlay = None
                 state.radio.current = None
                 state.radio.token = ''
                 state.radio.playing_station = False
@@ -809,6 +830,10 @@ class MusicBot(DJMixin, discord.Client):
         state.voice = None
 
     async def close(self):
+        if self.chat.task is not None:
+            pending = self.chat.task
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
         for state in self.states.values():
             state.radio.enabled = False
             state.radio.station = None

@@ -1,8 +1,62 @@
 """Continuous PCM crossfade for automatic tracks only (48 kHz, stereo, s16le)."""
 import audioop
+import threading
 import time
 
 import discord
+
+
+class SpokenMusic(discord.AudioSource):
+    """Mix one short announcement into the existing player, after any crossfade."""
+    FRAME = 3840
+    FADE = 12  # 240 ms
+
+    def __init__(self, source):
+        self.source = source
+        self.lock = threading.Lock()
+        self.pcm = b''
+        self.closed = False
+        self.position = 0
+
+    def offer(self, pcm):
+        with self.lock:
+            if self.closed or self.pcm or not pcm or len(pcm) % 4:
+                return False
+            self.pcm = pcm + bytes(-len(pcm) % self.FRAME)
+            self.position = -self.FADE
+            return True
+
+    def clear(self):
+        with self.lock:
+            self.pcm = b''
+
+    def read(self):
+        music = self.source.read()
+        if not music or not self.pcm:
+            return music
+        with self.lock:
+            if not self.pcm:
+                return music
+            i = self.position
+            length = len(self.pcm) // self.FRAME
+            self.position += 1
+            if i < 0:
+                return audioop.mul(music, 2, 1 - 0.8 * (i + self.FADE + 1) / self.FADE)
+            if i >= length:
+                if self.position >= length + self.FADE:
+                    self.pcm = b''
+                    return music
+                return audioop.mul(music, 2, 0.2 + 0.8 * (i - length + 1) / self.FADE)
+            voice = self.pcm[i * self.FRAME:(i + 1) * self.FRAME]
+        return audioop.add(audioop.mul(music, 2, 0.2), voice, 2)
+
+    def cleanup(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.pcm = b''
+        self.source.cleanup()
 
 
 class RadioMixer(discord.AudioSource):
