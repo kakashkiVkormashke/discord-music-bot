@@ -44,7 +44,7 @@ def test_votes_are_idempotent_and_can_be_changed(db):
 def test_ratings_isolated_by_guild_and_mode_and_gradually_block(db):
     info = track()
     for play in range(5):
-        db.rate(1, info, 'night', 7, str(play), -1)
+        db.rate(1, info, 'night', 7+play, str(play), -1)
     assert db.score(1, info['id'], 'night') == 0
     assert db.score(1, info['id'], 'normal') == 5
     assert db.score(2, info['id'], 'night') == 5
@@ -514,7 +514,7 @@ async def test_rating_gradually_changes_probability_not_only_block_threshold(cli
     state.radio.enabled = True
     low, high = track('low',title='Low'),track('high',title='High')
     for n in range(4):
-        await client.dj_db('rate',1,low,'normal',7,str(n),-1)
+        await client.dj_db('rate',1,low,'normal',7+n,str(n),-1)
     assert await client.dj_db('score',1,'low','normal') == 1
     monkeypatch.setattr(dj,'search_radio',lambda _: [low,high])
     rng = random.Random(42)

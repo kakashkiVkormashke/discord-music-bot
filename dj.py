@@ -4,6 +4,7 @@ import logging
 import os
 import random
 import time
+import threading
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
@@ -13,6 +14,7 @@ import discord
 import yt_dlp
 
 from dj_store import DJStore, identity, public_track, track_key
+from stations import STATIONS, station_alias
 
 log = logging.getLogger('music.dj')
 DJ_CHANNEL_ID = int(os.getenv('DJ_CHANNEL_ID', '1283114998800977930'))
@@ -54,6 +56,11 @@ class Radio:
     empty_paused: bool = False
     retry_after: float = 0
     last_requester: int | None = None
+    station: str | None = None
+    playing_station: bool = False
+    mixer: object = None
+    transition: object = None
+    audio_lock: object = field(default_factory=threading.Lock)
 
 
 def radio_allowed(info, recent, score=5, forbidden=()):
@@ -82,6 +89,9 @@ def search_radio(query):
 
 
 def parse_dj(text):
+    station = station_alias(text)
+    if station:
+        return 'station', station
     text = ' '.join(text.lower().replace('ё', 'е').split()).rstrip('!.?')
     modes = {'ночной вайб': 'night', 'под игры': 'gaming', 'угарчик': 'fun',
              'угарчик чисто': 'fun', 'обычное радио': 'normal'}
@@ -113,7 +123,7 @@ def parse_dj(text):
 
 
 class Controls(discord.ui.View):
-    def __init__(self, bot, guild_id, token=None):
+    def __init__(self, bot, guild_id, token=None, station=False):
         super().__init__(timeout=None if token is None else 21600)
         self.bot, self.guild_id, self.token = bot, guild_id, token
         actions = ([('radio','▶️ Радио'),('radio_off','Выключить радио'),('queue','📋 Очередь'),
@@ -121,6 +131,8 @@ class Controls(discord.ui.View):
                    if token is None else
                    [('like','❤️'),('dislike','👎'),('skip','⏭️'),('toggle_pause','⏯️'),
                     ('why','🔎 Почему?'),('stop','⏹️ Стоп')])
+        if station:
+            actions = [('toggle_pause','⏯️'),('radio_off','Выключить эфир'),('why','🔎 Источник'),('stop','⏹️ Стоп')]
         for action, label in actions:
             button = discord.ui.Button(label=label, custom_id=f'dj:{guild_id}:{token or "panel"}:{action}')
             async def click(interaction, action=action):
@@ -134,7 +146,16 @@ class Controls(discord.ui.View):
             action = 'mode' if token is None else 'tag'
             await self.bot.dj_click(interaction, guild_id, action, token, select.values[0])
         select.callback = selected
-        self.add_item(select)
+        if not station:
+            self.add_item(select)
+        if token is None:
+            station_select = discord.ui.Select(placeholder='📡 Онлайн-радио: выбрать станцию',
+                custom_id=f'dj:{guild_id}:panel:station',
+                options=[discord.SelectOption(label=data[0],value=key) for key,data in STATIONS.items()])
+            async def select_station(interaction):
+                await self.bot.dj_click(interaction,guild_id,'station',value=station_select.values[0])
+            station_select.callback = select_station
+            self.add_item(station_select)
 
 
 class DJMixin:
@@ -145,6 +166,22 @@ class DJMixin:
         self.dj_io_gate = asyncio.Semaphore(1)
         self.dj_post_lock = asyncio.Lock()
         self.dj_status_message = None
+        self.dj_ephemeral = {}
+        self.dj_reply_locks = [asyncio.Lock() for _ in range(32)]
+
+    async def dj_reply(self, interaction, text):
+        user = getattr(getattr(interaction, 'user', None), 'id', 0)
+        async with self.dj_reply_locks[user % len(self.dj_reply_locks)]:
+            previous = self.dj_ephemeral.pop(user, None)
+            await self.dj_delete(previous)
+            message = await interaction.followup.send(text, ephemeral=True, wait=True)
+            self.dj_ephemeral[user] = message
+        async def expire():
+            await asyncio.sleep(15)
+            if self.dj_ephemeral.get(user) is message:
+                self.dj_ephemeral.pop(user, None)
+                await self.dj_delete(message)
+        self.dj_task(expire())
 
     async def dj_delete(self, message):
         if message is not None:
@@ -255,15 +292,27 @@ class DJMixin:
 
     def dj_invalidate(self, state):
         radio = state.radio
-        radio.revision += 1
+        with radio.audio_lock:
+            radio.revision += 1
+            ready, radio.prepared = radio.prepared, None
         radio.candidates.clear()
-        if radio.prepared and radio.prepared.get('source'):
-            radio.prepared['source'].cleanup()
-        radio.prepared = None
+        if ready and ready.get('source'):
+            ready['source'].cleanup()
         if radio.preparing:
             radio.preparing.cancel()
             radio.preparing = None
         radio.retry_after = 0
+
+    def dj_claim_audio(self, state):
+        radio = state.radio
+        with radio.audio_lock:
+            ready = radio.prepared
+            if (not ready or not ready.get('source') or not radio.enabled or
+                    state.manual_pending or not state.queue.empty() or
+                    ready['revision'] != radio.revision):
+                return None
+            radio.prepared = None
+            return ready
 
     async def dj_command(self, message):
         parsed = parse_dj(message.content)
@@ -283,7 +332,25 @@ class DJMixin:
         if vc and vc.channel != target:
             return 'Управлять диджеем можно из моего голосового канала.'
         radio = state.radio
-        if action in {'radio', 'mode'}:
+        favorites = None
+        if action == 'radio' and value in {'по моим лайкам','по лайкам'}:
+            favorites = await self.dj_db('seeds', guild.id, member.id if value == 'по моим лайкам' else None,
+                                         radio.mode, include_tags=value != 'по моим лайкам')
+            if not favorites:
+                who = 'У тебя' if value == 'по моим лайкам' else 'На сервере'
+                return f'{who} пока нет понравившихся песен в режиме «{MODES[radio.mode]}». '
+                # The current playback is left intact when a collection is empty.
+            recent = await self.dj_db('recent',guild.id)
+            usable = []
+            for song in favorites:
+                score = await self.dj_db('score',guild.id,track_key(song),radio.mode)
+                if radio_allowed(song,recent,score,radio.forbidden):
+                    usable.append(song)
+            if not usable:
+                return (f'В коллекции {len(favorites)} песен, но сейчас ни одна не подходит: '
+                        'недавно звучала, длиннее 5 минут или исключена рейтингом. '
+                        'Обычное радио найдёт новые песни; прямой заказ разрешён без этих ограничений.')
+        if action in {'radio', 'mode', 'station'}:
             async with state.lock:
                 vc = guild.voice_client
                 if vc and vc.channel != target:
@@ -295,17 +362,34 @@ class DJMixin:
                         return 'Не удалось подключиться. Проверь Connect и Speak.'
                 state.voice = vc
                 radio.channel = channel
-                radio.enabled = True
+                was_station = radio.playing_station
+                radio.enabled = action != 'station'
+                radio.station = value if action == 'station' else None
+                if was_station or (action == 'station' and radio.automatic):
+                    state.generation += 1
+                    vc.stop()
                 if action == 'mode':
                     radio.mode = value
-                else:
+                elif action == 'radio':
                     radio.seed = value
                     radio.last_requester = member.id
                 self.dj_invalidate(state)
+            if action == 'station':
+                return f'Онлайн-радио: {STATIONS[value][0]}. Заказ из _ms прервёт эфир; после очереди вернусь к станции.'
+            if favorites is not None:
+                kind = 'твоим лайкам' if value == 'по моим лайкам' else 'лайкам сервера'
+                return f'Включена подборка по {kind}: {len(favorites)} песен. Настроение: {MODES[radio.mode]}.'
             return f'Радио включено: {MODES[radio.mode]}. Ручные заявки идут первыми.'
         if action == 'radio_off':
+            was_station = radio.playing_station
             radio.enabled = False
+            radio.station = None
+            if radio.playing_station and vc:
+                state.generation += 1
+                vc.stop()
             self.dj_invalidate(state)
+            if was_station:
+                return 'Эфир выключен. Ручные заявки сохранены.'
             return 'Автоподбор выключен. Текущий трек и ручная очередь доиграют.'
         if action == 'listeners':
             names = ', '.join(discord.utils.escape_markdown(m.display_name) for m in self.listeners(state))
@@ -335,27 +419,29 @@ class DJMixin:
         state = self.state_for(guild_id)
         radio = state.radio
         if token is not None and (token != radio.token or radio.current is None):
-            await interaction.followup.send('Этот трек уже закончился. Используй новую карточку.', ephemeral=True)
+            await self.dj_reply(interaction, 'Этот трек уже закончился. Используй новую карточку.')
             return
         target = getattr(getattr(interaction.user, 'voice', None), 'channel', None)
         vc = interaction.guild.voice_client
-        if not target or (vc and target != vc.channel) or (not vc and action not in {'radio','mode','mine','likes'}):
-            await interaction.followup.send('Кнопки доступны слушателям моего голосового канала.', ephemeral=True)
+        if not target or (vc and target != vc.channel) or (not vc and action not in {'radio','mode','mine','likes','station'}):
+            await self.dj_reply(interaction, 'Кнопки доступны слушателям моего голосового канала.')
             return
         try:
             if action in {'like', 'dislike'}:
+                value = 1 if action == 'like' else -1
+                previous = await self.dj_db('vote',guild_id,track_key(radio.current),radio.current_mode,interaction.user.id)
                 score = await self.dj_db('rate', guild_id, radio.current, radio.current_mode,
-                                         interaction.user.id, radio.token, 1 if action == 'like' else -1)
-                text = f'Оценка учтена. Рейтинг в режиме «{MODES[radio.current_mode]}»: {score}.'
+                                         interaction.user.id, radio.token, value)
+                text = ('Уже оценено. ' if previous == value else 'Оценка учтена. ') + f'Рейтинг в режиме «{MODES[radio.current_mode]}»: {score}.'
                 if score <= 0:
                     self.dj_invalidate(state)
             elif action == 'tag':
-                await self.dj_db('tag', guild_id, radio.current, value)
+                added = await self.dj_db('tag', guild_id, radio.current, value)
                 self.dj_invalidate(state)
-                text = 'Песня добавлена в коллекцию: ' + MODES[value]
+                text = ('Песня добавлена в коллекцию: ' if added else 'Уже есть в этой коллекции: ') + MODES[value]
             elif action == 'why':
                 text = radio.reason
-            elif action in {'radio','radio_off','mode','listeners','mine','likes'}:
+            elif action in {'radio','radio_off','mode','listeners','mine','likes','station'}:
                 if action in {'mine','likes'}:
                     value, action = ('по моим лайкам' if action == 'mine' else 'по лайкам'), 'radio'
                 text = await self.dj_action(interaction.guild, interaction.user, interaction.channel,
@@ -364,10 +450,10 @@ class DJMixin:
                 if action == 'toggle_pause':
                     action = 'resume' if vc and vc.is_paused() else 'pause'
                 text = await self.dj_transport(state, vc, action, token=token)
-            await interaction.followup.send(text, ephemeral=True)
+            await self.dj_reply(interaction, text)
         except Exception:
             log.exception('DJ button failed')
-            await interaction.followup.send('Не удалось выполнить действие. Проверь журнал бота.', ephemeral=True)
+            await self.dj_reply(interaction, 'Не удалось выполнить действие. Проверь журнал бота.')
 
     async def dj_transport(self, state, vc, action, token=None):
         async with state.lock:
@@ -382,6 +468,7 @@ class DJMixin:
                 return 'Сейчас: ' + (state.current or 'тишина') + '\n' + ('\n'.join(rows) or 'Очередь пуста.')
             if action == 'stop':
                 state.radio.enabled = False
+                state.radio.station = None
                 self.dj_invalidate(state)
                 state.radio.forbidden.clear()
                 state.radio.direction = state.radio.discovery = state.radio.seed = ''
@@ -426,7 +513,7 @@ class DJMixin:
             preferred_user = member.id
         if radio.seed == 'по лайкам':
             preferred_user = None
-        seeds = await self.dj_db('seeds', guild_id, preferred_user, mode)
+        seeds = await self.dj_db('seeds', guild_id, preferred_user, mode, include_tags=radio.seed != 'по моим лайкам')
         known_only = radio.discovery in {'только знакомое', 'только любимое'} or radio.seed in {'по лайкам','по моим лайкам'}
         base = query = ''
         if not radio.candidates:
@@ -577,16 +664,17 @@ class DJMixin:
         url = radio.current.get('webpage_url')
         if url and url.startswith(('https://','http://')):
             embed.url = url
-        embed.add_field(name='Режим', value=MODES[radio.mode])
+        embed.add_field(name='Режим', value='📡 Онлайн-радио' if info.get('station') else MODES[radio.mode])
         duration = info.get('duration')
-        embed.add_field(name='Длительность', value=f'{int(duration)//60}:{int(duration)%60:02}' if duration else 'неизвестна')
+        embed.add_field(name='Длительность', value='Прямой эфир' if info.get('station') else
+                        (f'{int(duration)//60}:{int(duration)%60:02}' if duration else 'неизвестна'))
         try:
             async with self.dj_post_lock:
                 await self.dj_delete(radio.card)
                 radio.card = None
                 await self.dj_delete(self.dj_status_message)
                 self.dj_status_message = None
-                radio.card = await channel.send(embed=embed, view=Controls(self, guild_id, radio.token))
+                radio.card = await channel.send(embed=embed, view=Controls(self, guild_id, radio.token, station=bool(info.get('station'))))
         except discord.HTTPException:
             log.warning('Could not send DJ track card')
 

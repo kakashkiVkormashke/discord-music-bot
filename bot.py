@@ -19,6 +19,8 @@ from dotenv import load_dotenv
 load_dotenv()
 from dj import DJMixin, Radio, DJ_CHANNEL_ID, radio_allowed
 from dj_store import track_key
+from stations import STATIONS, station_info
+from radio_audio import RadioMixer
 DEFAULT_CHANNEL_ID = int(os.getenv('TEXT_CHANNEL_ID', '1429229290540503061'))
 CHANNEL_CONFIG_PATH = Path(os.getenv('CHANNEL_CONFIG_PATH', 'channels.json'))
 CHANNEL_NAME_SUFFIX = os.getenv('CHANNEL_NAME_SUFFIX', '_ms').strip().lower() or '_ms'
@@ -26,7 +28,7 @@ PLAYLIST_BATCH_SIZE = max(1, min(int(os.getenv('PLAYLIST_BATCH_SIZE', '25')), 50
 PLAYLIST_MAX_ITEMS = max(PLAYLIST_BATCH_SIZE, int(os.getenv('PLAYLIST_MAX_ITEMS', '300')))
 QUEUE_MAX_SIZE = 50
 log = logging.getLogger('music')
-BUILD = 'pcm-dj-search-clean-20261212'
+BUILD = 'pcm-dj-stations-20261212'
 DAVEY_VERSION = version('davey')
 try:
     EJS_VERSION = version('yt-dlp-ejs')
@@ -473,6 +475,11 @@ class MusicBot(DJMixin, discord.Client):
             return await self._on_message(message)
         state = self.state_for(message.guild.id)
         state.manual_pending += 1
+        requester_channel = getattr(getattr(message.author, 'voice', None), 'channel', None)
+        if (state.manual_pending == 1 and state.radio.playing_station and state.voice and
+                requester_channel == state.voice.channel):
+            state.generation += 1
+            state.voice.stop()
         try:
             async with state.request_lock:
                 await self._on_message(message)
@@ -560,6 +567,7 @@ class MusicBot(DJMixin, discord.Client):
                 return
             if action == 'stop':
                 state.radio.enabled = False
+                state.radio.station = None
                 self.dj_invalidate(state)
                 state.radio.forbidden.clear()
                 state.radio.seed = state.radio.direction = state.radio.discovery = ''
@@ -628,12 +636,38 @@ class MusicBot(DJMixin, discord.Client):
     async def player(self, guild_id, state):
         while True:
             automatic = False
+            online = None
+            continuing = False
             ready = None
             reason = 'Ручная заявка — приоритет перед радио.'
+            transition = state.radio.transition
+            can_continue = (state.radio.mixer and not state.radio.mixer.closed and transition and
+                            transition['revision'] == state.radio.revision and state.radio.enabled and
+                            state.queue.empty() and not state.manual_pending)
+            if state.radio.mixer and not can_continue:
+                if state.voice:
+                    state.voice.stop()
+                state.radio.mixer.cleanup()
+                state.radio.mixer = None
+                state.radio.transition = None
             # Radio never occupies the manual queue. A new _ms request wins even
             # while the next automatic track is being searched or prepared.
-            if not state.queue.empty():
+            if can_continue:
+                ready = transition
+                state.radio.transition = None
+                automatic = continuing = True
+                channel = state.radio.channel
+                query = ready['info'].get('webpage_url') or ready['info']['title']
+                label, reason = ready['info']['title'], ready['reason']
+            elif not state.queue.empty():
                 channel, query, label = state.queue.get_nowait()
+            elif (state.radio.station and not state.manual_pending and self.listeners(state) and
+                    time.monotonic() >= state.radio.retry_after):
+                online = state.radio.station
+                channel = state.radio.channel
+                query = online
+                label = STATIONS[online][0]
+                reason = '📡 Прямой эфир станции. Ручные заявки прерывают эфир; после очереди он возобновится.'
             elif state.radio.enabled and not state.manual_pending:
                 self.dj_prefetch(guild_id, state)
                 if not state.radio.prepared or not self.listeners(state):
@@ -656,7 +690,7 @@ class MusicBot(DJMixin, discord.Client):
             version = state.generation
             vc = state.voice
             state.current = label
-            source = ready.get('source') if ready else None
+            source = ready.get('source') if ready and not continuing else None
             playback_id = f'{guild_id}-{time.monotonic_ns()}'
             started = time.monotonic()
             try:
@@ -665,11 +699,16 @@ class MusicBot(DJMixin, discord.Client):
                     source.cleanup()
                     source = None
                 log.info('extract_start id=%s kind=%s', playback_id, 'url' if is_url(query) else 'search')
-                info = ready['info'] if ready and time.monotonic() - ready['at'] < 600 else await asyncio.to_thread(extract, query)
+                if online:
+                    info = await self.dj_io(station_info, online)
+                else:
+                    info = ready['info'] if ready and time.monotonic() - ready['at'] < 600 else await asyncio.to_thread(extract, query)
                 log.info('extract_done id=%s elapsed=%.2fs format=%s protocol=%s',
                          playback_id, time.monotonic() - started, info.get('format_id'), info.get('protocol'))
                 async with state.lock:
                     if version != state.generation or vc is not state.voice or not vc or not vc.is_connected():
+                        continue
+                    if online and (state.radio.station != online or state.manual_pending or not state.queue.empty()):
                         continue
                     if automatic:
                         score = await self.dj_db('score', guild_id, track_key(info), state.radio.mode)
@@ -685,20 +724,35 @@ class MusicBot(DJMixin, discord.Client):
                         if not future.done():
                             future.set_result(error)
 
-                    source = source or DiagnosticPCM(
-                        info['url'],
-                        playback_id=playback_id,
-                        before_options='-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -rw_timeout 15000000',
-                        options='-vn -loglevel warning',
-                    )
-                    state.audio = source
+                    if continuing:
+                        mixer = state.radio.mixer
+                        mixer.set_future(done)
+                        state.audio = mixer
+                    else:
+                        source = source or DiagnosticPCM(
+                            info['url'], playback_id=playback_id,
+                            before_options='-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -rw_timeout 15000000',
+                            options='-vn -loglevel warning')
+                        if automatic and (info.get('duration') or 0) > 6:
+                            def transitioned(item, radio=state.radio):
+                                radio.transition = item
+                            mixer = RadioMixer(source, info, claim_next=lambda: self.dj_claim_audio(state),
+                                               on_transition=transitioned, loop=loop)
+                            mixer.set_future(done)
+                            state.radio.mixer = mixer
+                            state.audio = mixer
+                            vc.play(mixer, after=mixer.audio_finished)
+                        else:
+                            state.audio = source
+                            vc.play(source, after=lambda error, callback=finish, event_loop=loop:
+                                    event_loop.call_soon_threadsafe(callback, error))
                     state.stage = 'чтение аудиопотока'
-                    vc.play(source, after=lambda error, callback=finish, event_loop=loop:
-                            event_loop.call_soon_threadsafe(callback, error))
                     source = None
                     state.current = info.get('title', label or query)
+                    state.radio.playing_station = bool(online)
                 try:
-                    await self.dj_db('remember', guild_id, info, played=True)
+                    if not online:
+                        await self.dj_db('remember', guild_id, info, played=True)
                     await self.dj_card(guild_id, state, info, automatic, reason)
                 except Exception:
                     log.exception('DJ metadata/card failed; audio will continue')
@@ -725,7 +779,10 @@ class MusicBot(DJMixin, discord.Client):
                 state.audio = None
                 state.radio.current = None
                 state.radio.token = ''
-                if not automatic:
+                state.radio.playing_station = False
+                if online and state.radio.station == online and not state.manual_pending and state.queue.empty():
+                    state.radio.retry_after = time.monotonic() + 3
+                if not automatic and not online:
                     state.queue.task_done()
 
     async def on_voice_state_update(self, member, before, after):
@@ -744,6 +801,7 @@ class MusicBot(DJMixin, discord.Client):
             return
         state.generation += 1
         state.radio.enabled = False
+        state.radio.station = None
         self.dj_invalidate(state)
         self.clear_queue(state)
         if state.voice:
@@ -753,7 +811,10 @@ class MusicBot(DJMixin, discord.Client):
     async def close(self):
         for state in self.states.values():
             state.radio.enabled = False
+            state.radio.station = None
             self.dj_invalidate(state)
+            if state.radio.mixer:
+                state.radio.mixer.cleanup()
         for task in list(self.dj_jobs):
             task.cancel()
         await asyncio.gather(*list(self.dj_jobs), return_exceptions=True)

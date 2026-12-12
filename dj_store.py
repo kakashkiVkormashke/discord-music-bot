@@ -51,6 +51,17 @@ class DJStore:
             CREATE TABLE IF NOT EXISTS panels(guild INTEGER PRIMARY KEY,channel INTEGER,message INTEGER);
         ''')
         self.db.commit()
+        # Migrate older per-play votes: keep each person's latest choice only.
+        with self.db:
+            self.db.execute('DELETE FROM votes WHERE rowid NOT IN '
+                            '(SELECT MAX(rowid) FROM votes GROUP BY guild,key,mode,user)')
+            self.db.execute('CREATE UNIQUE INDEX IF NOT EXISTS one_person_vote ON votes(guild,key,mode,user)')
+
+    def vote(self, guild, key, mode, user):
+        with self.lock:
+            row = self.db.execute('SELECT value FROM votes WHERE guild=? AND key=? AND mode=? AND user=?',
+                                  (guild,key,mode,user)).fetchone()
+            return row[0] if row else 0
 
     def remember(self, guild, info, played=False):
         data = public_track(info)
@@ -87,19 +98,20 @@ class DJStore:
     def tag(self, guild, info, mode):
         data = self.remember(guild, info)
         with self.lock, self.db:
-            self.db.execute('INSERT OR IGNORE INTO tags VALUES(?,?,?)', (guild, data['id'], mode))
+            inserted = self.db.execute('INSERT OR IGNORE INTO tags VALUES(?,?,?)', (guild, data['id'], mode))
+            return inserted.rowcount == 1
 
-    def seeds(self, guild, user, mode):
+    def seeds(self, guild, user, mode, include_tags=True):
         with self.lock:
             where_user = 'AND v.user=?' if user is not None else ''
             params = (guild,user,mode) if user is not None else (guild,mode)
             rows = self.db.execute('''SELECT t.data FROM tracks t JOIN votes v
                 ON t.guild=v.guild AND t.key=v.key WHERE t.guild=? ''' + where_user + '''
-                AND v.mode=? GROUP BY t.key HAVING SUM(v.value)>0 ORDER BY MAX(v.rowid) DESC LIMIT 30''', params).fetchall()
+                AND v.mode=? GROUP BY t.key HAVING SUM(v.value)>0 ORDER BY RANDOM() LIMIT 50''', params).fetchall()
             tagged = self.db.execute('SELECT t.data FROM tracks t JOIN tags x '
-                'ON t.guild=x.guild AND t.key=x.key WHERE t.guild=? AND x.mode=? LIMIT 30',
+                'ON t.guild=x.guild AND t.key=x.key WHERE t.guild=? AND x.mode=? ORDER BY RANDOM() LIMIT 50',
                 (guild, mode)).fetchall()
-            return [json.loads(r[0]) for r in rows + tagged]
+            return [json.loads(r[0]) for r in rows + (tagged if include_tags else [])]
 
     def request(self, guild, message, user, query):
         with self.lock, self.db:

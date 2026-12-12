@@ -8,6 +8,8 @@ def main():
     if hasattr(os, 'geteuid') and os.geteuid() == 0:
         import pwd
         account = pwd.getpwnam('bot')
+        os.environ['HOME'] = account.pw_dir
+        os.environ['XDG_CACHE_HOME'] = str(Path(account.pw_dir) / '.cache')
         database = Path(os.getenv('DJ_DATA_PATH', '/app/data/dj.sqlite3'))
         database.parent.mkdir(parents=True, exist_ok=True)
         # A mounted data directory can mask ownership set during Docker build.
