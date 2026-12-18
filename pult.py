@@ -125,6 +125,10 @@ class PultMixin:
             return
         if not await self.dj_db('consume_pult_nonce', message.guild.id, data['nonce'], data['ts'], time.time()):
             return
+        # Another command can be accepted while the SQLite worker is awaited.
+        now = time.monotonic()
+        if now - self.pult_last.get(key, -100) < 2:
+            return
         self.pult_last[key] = now
         member = self.pult_member(message, data)
         if member is None:

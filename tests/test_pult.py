@@ -189,3 +189,10 @@ async def test_recheck_consent_inside_state_lock(relay):
     await task
     voice.stop.assert_not_called(); c.say.assert_not_awaited()
     await c.close()
+
+
+async def test_concurrent_distinct_nonces_obey_per_person_rate_limit(relay):
+    c, _, _, _, _, voice, _, _, make = relay
+    await asyncio.gather(c.on_message(make(nonce='1'*24)), c.on_message(make(nonce='2'*24)))
+    voice.stop.assert_called_once()
+    await c.close()
