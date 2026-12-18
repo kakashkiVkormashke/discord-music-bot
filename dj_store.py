@@ -113,6 +113,14 @@ class DJStore:
                 (guild, mode)).fetchall()
             return [json.loads(r[0]) for r in rows + (tagged if include_tags else [])]
 
+    def consume_pult_nonce(self, guild, nonce, ts, now):
+        with self.lock, self.db:
+            self.db.execute('CREATE TABLE IF NOT EXISTS pult_nonces(guild INTEGER, nonce TEXT, expires REAL, PRIMARY KEY(guild,nonce))')
+            if not -3 <= now - ts <= 20:
+                return False
+            cursor = self.db.execute('INSERT OR IGNORE INTO pult_nonces VALUES(?,?,?)', (guild, nonce, ts + 23))
+            return cursor.rowcount == 1
+
     def request(self, guild, message, user, query):
         with self.lock, self.db:
             self.db.execute('INSERT OR IGNORE INTO requests VALUES(?,?,?,?)', (guild, message, user, query))
@@ -145,3 +153,4 @@ class DJStore:
     def close(self):
         with self.lock:
             self.db.close()
+

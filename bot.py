@@ -21,6 +21,7 @@ from dj import DJMixin, Radio, DJ_CHANNEL_ID, radio_allowed
 from dj_store import track_key
 from stations import STATIONS, station_info
 from radio_audio import RadioMixer
+from pult import PultMixin, BOT_ID as PULT_BOT_ID
 DEFAULT_CHANNEL_ID = int(os.getenv('TEXT_CHANNEL_ID', '1429229290540503061'))
 CHANNEL_CONFIG_PATH = Path(os.getenv('CHANNEL_CONFIG_PATH', 'channels.json'))
 CHANNEL_NAME_SUFFIX = os.getenv('CHANNEL_NAME_SUFFIX', '_ms').strip().lower() or '_ms'
@@ -336,7 +337,7 @@ class GuildState:
     radio: Radio = field(default_factory=Radio)
 
 
-class MusicBot(DJMixin, discord.Client):
+class MusicBot(PultMixin, DJMixin, discord.Client):
     def __init__(self):
         intents = discord.Intents.none()
         intents.guilds = True
@@ -347,6 +348,7 @@ class MusicBot(DJMixin, discord.Client):
         self.states = {}
         self.channels = self.load_channels()
         self.init_dj()
+        self.init_pult()
 
     async def setup_hook(self):
         self.dj_task(self.dj_watch())
@@ -458,6 +460,8 @@ class MusicBot(DJMixin, discord.Client):
         await self.say(message.channel, f'Готово. На этом сервере слушаю только <#{channel_id}>. Настройка сохранена в {saved_to}.')
 
     async def on_message(self, message):
+        if message.guild and getattr(message.author, 'id', None) == PULT_BOT_ID:
+            return await self.handle_pult(message)
         if message.author.bot or not message.guild:
             return
         text = message.content.strip()
@@ -473,16 +477,22 @@ class MusicBot(DJMixin, discord.Client):
             manual = False
         if not manual:
             return await self._on_message(message)
-        state = self.state_for(message.guild.id)
+        return await self.manual_music(message.guild, message.author, lambda: self._on_message(message))
+
+    async def manual_music(self, guild, actor, operation, *, guard=None):
+        if guard is not None and not guard():
+            return
+        state = self.state_for(guild.id)
         state.manual_pending += 1
-        requester_channel = getattr(getattr(message.author, 'voice', None), 'channel', None)
+        requester_channel = getattr(getattr(actor, 'voice', None), 'channel', None)
         if (state.manual_pending == 1 and state.radio.playing_station and state.voice and
                 requester_channel == state.voice.channel):
             state.generation += 1
             state.voice.stop()
         try:
             async with state.request_lock:
-                await self._on_message(message)
+                if guard is None or guard():
+                    await operation()
         finally:
             state.manual_pending -= 1
 
@@ -529,32 +539,38 @@ class MusicBot(DJMixin, discord.Client):
                            f'Микрофон бота выключен: {getattr(voice, "self_mute", None)}\n'
                            f'Говорить запрещено (suppress): {getattr(voice, "suppress", None)}')
             return
-        log.info('request guild=%s action=%s', message.guild.id, action)
+        return await self.execute_music(message.guild, message.channel, message.author, getattr(message, 'id', 0), action, query)
+
+    async def execute_music(self, guild, channel, actor, request_id, action, query, *, guard=None):
+        state = self.state_for(guild.id)
+        log.info('request guild=%s action=%s', guild.id, action)
         request_generation = state.generation
         playlist = None
         if action == 'play' and query and should_probe_playlist(query):
             probe_started = time.monotonic()
-            log.info('playlist_probe_start guild=%s', message.guild.id)
+            log.info('playlist_probe_start guild=%s', guild.id)
             try:
                 playlist = await asyncio.to_thread(extract_playlist, query)
             except Exception as error:
-                log.warning('Playlist extraction failed in guild %s: %s', message.guild.id, type(error).__name__)
+                log.warning('Playlist extraction failed in guild %s: %s', guild.id, type(error).__name__)
             finally:
-                log.info('playlist_probe_done guild=%s elapsed=%.2fs', message.guild.id,
+                log.info('playlist_probe_done guild=%s elapsed=%.2fs', guild.id,
                          time.monotonic() - probe_started)
 
         async with state.lock:
-            if action == 'play' and request_generation != state.generation:
-                await self.say(message.channel, 'Запрос отменён остановкой или переключением воспроизведения.')
+            if guard is not None and not guard():
                 return
-            member_voice = getattr(message.author, 'voice', None)
+            if action == 'play' and request_generation != state.generation:
+                await self.say(channel, 'Запрос отменён остановкой или переключением воспроизведения.')
+                return
+            member_voice = getattr(actor, 'voice', None)
             target = member_voice.channel if member_voice else None
             if not isinstance(target, discord.VoiceChannel):
-                await self.say(message.channel, 'Сначала зайди в обычный голосовой канал.')
+                await self.say(channel, 'Сначала зайди в обычный голосовой канал.')
                 return
-            vc = message.guild.voice_client
+            vc = guild.voice_client
             if vc and vc.channel != target:
-                await self.say(message.channel, 'Зайди в мой голосовой канал, чтобы заказать трек или управлять музыкой.')
+                await self.say(channel, 'Зайди в мой голосовой канал, чтобы заказать трек или управлять музыкой.')
                 return
             state.voice = vc
             if action == 'queue':
@@ -563,7 +579,7 @@ class MusicBot(DJMixin, discord.Client):
                 if state.playlist:
                     left = len(state.playlist.items) - state.playlist.offset
                     tail = f'\nПлейлист: {state.playlist.title}, осталось не загружено: {left}'
-                await self.say(message.channel, 'Сейчас: ' + (state.current or 'тишина') + '\nОчередь:\n' + ('\n'.join(upcoming[:15]) or 'пуста') + tail)
+                await self.say(channel, 'Сейчас: ' + (state.current or 'тишина') + '\nОчередь:\n' + ('\n'.join(upcoming[:15]) or 'пуста') + tail)
                 return
             if action == 'stop':
                 state.radio.enabled = False
@@ -580,58 +596,58 @@ class MusicBot(DJMixin, discord.Client):
                     vc.stop()
                     await vc.disconnect()
                 state.voice = None
-                await self.say(message.channel, 'Остановлено, очередь очищена.')
+                await self.say(channel, 'Остановлено, очередь очищена.')
                 return
             if action == 'skip':
                 state.generation += 1
                 if vc:
                     vc.stop()
-                await self.say(message.channel, 'Перехожу к следующему треку.')
+                await self.say(channel, 'Перехожу к следующему треку.')
                 return
             if action == 'playlist_next':
-                added, left = self.enqueue_playlist_batch(state, message.channel)
+                added, left = self.enqueue_playlist_batch(state, channel)
                 if added:
-                    await self.say(message.channel, f'Докинул из плейлиста: {added}. Осталось не загружено: {left}.')
+                    await self.say(channel, f'Докинул из плейлиста: {added}. Осталось не загружено: {left}.')
                 elif state.playlist:
-                    await self.say(message.channel, 'Очередь заполнена или плейлист уже закончился.')
+                    await self.say(channel, 'Очередь заполнена или плейлист уже закончился.')
                 else:
-                    await self.say(message.channel, 'Сначала скинь ссылку на плейлист.')
+                    await self.say(channel, 'Сначала скинь ссылку на плейлист.')
                 return
             if action in {'pause', 'resume'}:
                 if vc and action == 'pause' and vc.is_playing():
                     vc.pause()
-                    await self.say(message.channel, 'Пауза.')
+                    await self.say(channel, 'Пауза.')
                 elif vc and action == 'resume' and vc.is_paused():
                     vc.resume()
-                    await self.say(message.channel, 'Продолжаю.')
+                    await self.say(channel, 'Продолжаю.')
                 else:
-                    await self.say(message.channel, 'Сейчас нет трека для этого действия.')
+                    await self.say(channel, 'Сейчас нет трека для этого действия.')
                 return
             if not query or len(query) > 500:
-                await self.say(message.channel, 'Напиши название или ссылку длиной до 500 символов.')
+                await self.say(channel, 'Напиши название или ссылку длиной до 500 символов.')
                 return
             if state.queue.full():
-                await self.say(message.channel, f'Очередь заполнена ({QUEUE_MAX_SIZE} запросов).')
+                await self.say(channel, f'Очередь заполнена ({QUEUE_MAX_SIZE} запросов).')
                 return
             if not vc or not vc.is_connected():
                 try:
                     state.voice = await target.connect(timeout=30, self_deaf=True)
                 except (discord.DiscordException, asyncio.TimeoutError):
-                    await self.say(message.channel, 'Не удалось подключиться. Проверь мои права Connect и Speak.')
+                    await self.say(channel, 'Не удалось подключиться. Проверь мои права Connect и Speak.')
                     return
             if playlist:
                 state.playlist = PlaylistSession(playlist['title'], playlist['items'])
-                added, left = self.enqueue_playlist_batch(state, message.channel)
-                await self.say(message.channel, f'Плейлист найден: {discord.utils.escape_markdown(state.playlist.title)}. Добавил {added} треков, осталось не загружено: {left}. Напиши «дальше», чтобы докинуть следующую порцию.')
+                added, left = self.enqueue_playlist_batch(state, channel)
+                await self.say(channel, f'Плейлист найден: {discord.utils.escape_markdown(state.playlist.title)}. Добавил {added} треков, осталось не загружено: {left}. Напиши «дальше», чтобы докинуть следующую порцию.')
                 return
-            state.queue.put_nowait((message.channel, query, query))
+            state.queue.put_nowait((channel, query, query))
             # Manual requests can repeat freely and always precede the radio buffer.
             self.dj_invalidate(state)
             try:
-                await self.dj_db('request', message.guild.id, message.id, message.author.id, query)
+                await self.dj_db('request', guild.id, request_id, actor.id, query)
             except Exception:
                 log.exception('Could not save request seed; playback will continue')
-            await self.say(message.channel, 'Добавлено: ' + discord.utils.escape_markdown(query))
+            await self.say(channel, 'Добавлено: ' + discord.utils.escape_markdown(query))
 
     async def player(self, guild_id, state):
         while True:
@@ -838,3 +854,4 @@ if __name__ == '__main__':
         if not shutil.which(binary):
             raise SystemExit(f'Install {binary} and add it to PATH')
     MusicBot().run(token, log_handler=None)
+

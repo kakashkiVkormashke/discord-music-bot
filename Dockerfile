@@ -7,5 +7,6 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && pip check
 RUN useradd --create-home bot
 RUN mkdir -p /app/data && chown bot:bot /app/data
-COPY bot.py dj.py dj_store.py stations.py radio_audio.py entrypoint.py ./
+COPY bot.py dj.py dj_store.py stations.py radio_audio.py pult.py entrypoint.py ./
 CMD ["python", "-u", "entrypoint.py"]
+
