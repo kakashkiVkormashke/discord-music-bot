@@ -17,10 +17,11 @@ import yt_dlp
 from dotenv import load_dotenv
 
 load_dotenv()
-from dj import DJMixin, Radio, DJ_CHANNEL_ID, radio_allowed
+from dj import DJMixin, Radio, DJ_CHANNEL_ID, MediaProviderLogger, radio_allowed
 from dj_store import track_key
 from stations import STATIONS, station_info
 from radio_audio import RadioMixer
+from pult import PultMixin, BOT_ID as PULT_BOT_ID
 DEFAULT_CHANNEL_ID = int(os.getenv('TEXT_CHANNEL_ID', '1429229290540503061'))
 CHANNEL_CONFIG_PATH = Path(os.getenv('CHANNEL_CONFIG_PATH', 'channels.json'))
 CHANNEL_NAME_SUFFIX = os.getenv('CHANNEL_NAME_SUFFIX', '_ms').strip().lower() or '_ms'
@@ -41,10 +42,26 @@ def safe_diagnostic(text):
     return re.sub(r'https?://[^\s\'"<>]+', '<media-url>', str(text), flags=re.I)[-2000:]
 
 
+class _PrivateTrackTitle(str):
+    """Preserve the exact title while withholding private playback diagnostics."""
+
+
+def _private_media_callback(callback):
+    def finished(error):
+        try:
+            callback(error)
+        except Exception as exc:
+            # discord.py otherwise logs the callback exception with the full
+            # original playback exception chained to it.
+            log.warning('stage=media_callback_failed reason=%s', type(exc).__name__)
+    return finished
+
+
 class DiagnosticPCM(discord.FFmpegPCMAudio):
     """The existing PCM output with counters and captured FFmpeg stderr."""
 
     def __init__(self, url, *, playback_id, **kwargs):
+        self._diagnostic_private = kwargs.pop('private_media', False)
         self.playback_id = playback_id
         self.frames = 0
         self.started = time.monotonic()
@@ -55,7 +72,11 @@ class DiagnosticPCM(discord.FFmpegPCMAudio):
         try:
             self._diagnostic_errors = tempfile.TemporaryFile(mode='w+b')
         except OSError:
-            log.warning('Cannot capture FFmpeg stderr; using container stderr')
+            if self._diagnostic_private:
+                log.warning('Cannot capture private FFmpeg stderr; discarding it')
+                self._diagnostic_errors = open(os.devnull, 'w+b')
+            else:
+                log.warning('Cannot capture FFmpeg stderr; using container stderr')
         try:
             super().__init__(url, stderr=self._diagnostic_errors, **kwargs)
         except BaseException:
@@ -81,7 +102,10 @@ class DiagnosticPCM(discord.FFmpegPCMAudio):
         position = errors.tell()
         try:
             errors.seek(0, os.SEEK_END)
-            errors.seek(max(0, errors.tell() - 2000))
+            size = errors.tell()
+            if self._diagnostic_private:
+                return 'stage=decoder_diagnostic reason=ffmpeg' if size else ''
+            errors.seek(max(0, size - 2000))
             return safe_diagnostic(errors.read().decode('utf-8', errors='replace')).strip()
         finally:
             errors.seek(position)
@@ -97,6 +121,10 @@ class DiagnosticPCM(discord.FFmpegPCMAudio):
             process = getattr(self, '_process', None)
             try:
                 super().cleanup()
+            except Exception as error:
+                if not self._diagnostic_private:
+                    raise
+                log.warning('stage=decoder_cleanup_failed reason=%s', type(error).__name__)
             finally:
                 tail = self.error_tail()
                 code = process.poll() if hasattr(process, 'poll') else None
@@ -181,6 +209,7 @@ def should_probe_playlist(query):
 def ydl_options(**extra):
     options = {
         'quiet': True,
+        'logger': MediaProviderLogger(log),
         'socket_timeout': 20,
         'retries': 2,
         'extractor_retries': 2,
@@ -336,7 +365,7 @@ class GuildState:
     radio: Radio = field(default_factory=Radio)
 
 
-class MusicBot(DJMixin, discord.Client):
+class MusicBot(PultMixin, DJMixin, discord.Client):
     def __init__(self):
         intents = discord.Intents.none()
         intents.guilds = True
@@ -347,6 +376,7 @@ class MusicBot(DJMixin, discord.Client):
         self.states = {}
         self.channels = self.load_channels()
         self.init_dj()
+        self.init_pult()
 
     async def setup_hook(self):
         self.dj_task(self.dj_watch())
@@ -415,6 +445,41 @@ class MusicBot(DJMixin, discord.Client):
                  discord.__version__, yt_dlp.version.__version__, EJS_VERSION, DAVEY_VERSION)
         self.dj_task(self.dj_boot())
 
+    def apply_skip(self, state, vc):
+        """Apply the existing skip effect; callers hold state.lock."""
+        state.generation += 1
+        if vc:
+            vc.stop()
+
+    @staticmethod
+    def private_track_title(query):
+        return _PrivateTrackTitle(query)
+
+    def queue_manual_track(self, state, channel, query):
+        """Use the ordinary manual-track queue operation under state.lock."""
+        state.queue.put_nowait((channel, query, query))
+        # Manual requests can repeat freely and always precede the radio buffer.
+        self.dj_invalidate(state)
+
+    async def record_manual_request(self, guild_id, request_id, actor_id, query):
+        await self.dj_db('request', guild_id, request_id, actor_id, query)
+
+    async def acknowledge_manual_track(self, channel, query):
+        await self.say(channel, 'Добавлено: ' + discord.utils.escape_markdown(query))
+
+    def yield_live_station_for_relay(self, state, vc):
+        """Yield an actual live station only after an admitted relay is queued."""
+        if vc is None or state.voice is not vc or not state.radio.playing_station:
+            return
+        try:
+            if vc.is_playing() or vc.is_paused():
+                vc.stop()
+                # Do not cancel unrelated in-flight playlist probes. Also avoid
+                # a second stop by an ordinary request before the audio callback.
+                state.radio.playing_station = False
+        except Exception as error:
+            log.warning('stage=station_yield_unconfirmed reason=%s', type(error).__name__)
+
     def clear_queue(self, state):
         while not state.queue.empty():
             state.queue.get_nowait()
@@ -458,6 +523,9 @@ class MusicBot(DJMixin, discord.Client):
         await self.say(message.channel, f'Готово. На этом сервере слушаю только <#{channel_id}>. Настройка сохранена в {saved_to}.')
 
     async def on_message(self, message):
+        if (self.pult_enabled and message.guild and message.author.bot and
+                getattr(message.author, 'id', None) == PULT_BOT_ID):
+            return await self.handle_pult(message)
         if message.author.bot or not message.guild:
             return
         text = message.content.strip()
@@ -583,9 +651,7 @@ class MusicBot(DJMixin, discord.Client):
                 await self.say(message.channel, 'Остановлено, очередь очищена.')
                 return
             if action == 'skip':
-                state.generation += 1
-                if vc:
-                    vc.stop()
+                self.apply_skip(state, vc)
                 await self.say(message.channel, 'Перехожу к следующему треку.')
                 return
             if action == 'playlist_next':
@@ -624,14 +690,12 @@ class MusicBot(DJMixin, discord.Client):
                 added, left = self.enqueue_playlist_batch(state, message.channel)
                 await self.say(message.channel, f'Плейлист найден: {discord.utils.escape_markdown(state.playlist.title)}. Добавил {added} треков, осталось не загружено: {left}. Напиши «дальше», чтобы докинуть следующую порцию.')
                 return
-            state.queue.put_nowait((message.channel, query, query))
-            # Manual requests can repeat freely and always precede the radio buffer.
-            self.dj_invalidate(state)
+            self.queue_manual_track(state, message.channel, query)
             try:
-                await self.dj_db('request', message.guild.id, message.id, message.author.id, query)
+                await self.record_manual_request(message.guild.id, message.id, message.author.id, query)
             except Exception:
                 log.exception('Could not save request seed; playback will continue')
-            await self.say(message.channel, 'Добавлено: ' + discord.utils.escape_markdown(query))
+            await self.acknowledge_manual_track(message.channel, query)
 
     async def player(self, guild_id, state):
         while True:
@@ -691,7 +755,10 @@ class MusicBot(DJMixin, discord.Client):
             vc = state.voice
             state.current = label
             source = ready.get('source') if ready and not continuing else None
-            playback_id = f'{guild_id}-{time.monotonic_ns()}'
+            # DJ seeds can have come from the persisted relay history, where
+            # the title is plain text. Treat derived decoder diagnostics likewise.
+            private_media = automatic or isinstance(query, _PrivateTrackTitle)
+            playback_id = f'{"media" if private_media else guild_id}-{time.monotonic_ns()}'
             started = time.monotonic()
             try:
                 state.stage = 'поиск аудио'
@@ -703,8 +770,11 @@ class MusicBot(DJMixin, discord.Client):
                     info = await self.dj_io(station_info, online)
                 else:
                     info = ready['info'] if ready and time.monotonic() - ready['at'] < 600 else await asyncio.to_thread(extract, query)
-                log.info('extract_done id=%s elapsed=%.2fs format=%s protocol=%s',
-                         playback_id, time.monotonic() - started, info.get('format_id'), info.get('protocol'))
+                if private_media:
+                    log.info('extract_done id=%s elapsed=%.2fs', playback_id, time.monotonic() - started)
+                else:
+                    log.info('extract_done id=%s elapsed=%.2fs format=%s protocol=%s',
+                             playback_id, time.monotonic() - started, info.get('format_id'), info.get('protocol'))
                 async with state.lock:
                     if version != state.generation or vc is not state.voice or not vc or not vc.is_connected():
                         continue
@@ -730,7 +800,7 @@ class MusicBot(DJMixin, discord.Client):
                         state.audio = mixer
                     else:
                         source = source or DiagnosticPCM(
-                            info['url'], playback_id=playback_id,
+                            info['url'], playback_id=playback_id, private_media=private_media,
                             before_options='-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -rw_timeout 15000000',
                             options='-vn -loglevel warning')
                         if automatic and (info.get('duration') or 0) > 6:
@@ -741,11 +811,12 @@ class MusicBot(DJMixin, discord.Client):
                             mixer.set_future(done)
                             state.radio.mixer = mixer
                             state.audio = mixer
-                            vc.play(mixer, after=mixer.audio_finished)
+                            vc.play(mixer, after=_private_media_callback(mixer.audio_finished))
                         else:
                             state.audio = source
-                            vc.play(source, after=lambda error, callback=finish, event_loop=loop:
-                                    event_loop.call_soon_threadsafe(callback, error))
+                            def after(error, callback=finish, event_loop=loop):
+                                event_loop.call_soon_threadsafe(callback, error)
+                            vc.play(source, after=_private_media_callback(after) if private_media else after)
                     state.stage = 'чтение аудиопотока'
                     source = None
                     state.current = info.get('title', label or query)
@@ -755,19 +826,24 @@ class MusicBot(DJMixin, discord.Client):
                         await self.dj_db('remember', guild_id, info, played=True)
                     await self.dj_card(guild_id, state, info, automatic, reason)
                 except Exception:
-                    log.exception('DJ metadata/card failed; audio will continue')
+                    if private_media:
+                        log.warning('stage=metadata_error reason=private_media')
+                    else:
+                        log.exception('DJ metadata/card failed; audio will continue')
                 if automatic:
                     self.dj_prefetch(guild_id, state)
                 if getattr(channel, 'id', None) != DJ_CHANNEL_ID:
                     await self.say(channel, 'Играет: ' + discord.utils.escape_markdown(state.current or query))
                 error = await done
                 if error:
-                    log.warning('audio_error id=%s: %s', playback_id, safe_diagnostic(error))
+                    detail = type(error).__name__ if private_media else safe_diagnostic(error)
+                    log.warning('audio_error id=%s: %s', playback_id, detail)
                     await self.say(channel, 'Поток прервался. Перехожу к следующему запросу.')
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                log.warning('Playback failed id=%s: %s: %s', playback_id, type(error).__name__, safe_diagnostic(error))
+                detail = 'private_media' if private_media else safe_diagnostic(error)
+                log.warning('Playback failed id=%s: %s: %s', playback_id, type(error).__name__, detail)
                 if version == state.generation:
                     await self.say(channel, str(error) if isinstance(error, UserMediaError) else
                                    'Не удалось воспроизвести запрос. Попробуй другое название или ссылку; если повторяется — проверь журнал сервера и обнови yt-dlp.')

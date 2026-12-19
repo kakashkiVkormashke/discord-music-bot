@@ -78,9 +78,25 @@ def radio_allowed(info, recent, score=5, forbidden=()):
     return all(key != old_key and (not name or name != old_name) for old_key, old_name in recent)
 
 
+class MediaProviderLogger:
+    """Provider diagnostics may include the exact Discord title or a signed URL."""
+    def __init__(self, logger):
+        self.logger = logger
+
+    def debug(self, message):
+        pass
+
+    def warning(self, message):
+        self.logger.warning('stage=provider_warning reason=media_provider')
+
+    def error(self, message):
+        self.logger.warning('stage=provider_error reason=media_provider')
+
+
 def search_radio(query):
     # Flat results only: no signed streams are requested until preparing the next track.
-    with yt_dlp.YoutubeDL({'quiet': True, 'extract_flat': True, 'noplaylist': True,
+    with yt_dlp.YoutubeDL({'quiet': True, 'logger': MediaProviderLogger(log),
+                           'extract_flat': True, 'noplaylist': True,
                           'socket_timeout': 12, 'retries': 1, 'extractor_retries': 1,
                           'playlistend': 10, 'js_runtimes': {'deno': {}}}) as ydl:
         info = ydl.extract_info('ytsearch10:' + query, download=False)
@@ -216,7 +232,7 @@ class DJMixin:
     async def dj_io(self, function, *args):
         # A cancelled mode/search must not leave many concurrent yt-dlp threads.
         await self.dj_io_gate.acquire()
-        task = self.dj_task(asyncio.to_thread(function, *args))
+        task = self.dj_task(asyncio.to_thread(function, *args), private_media=True)
         task.add_done_callback(lambda _: self.dj_io_gate.release())
         return await asyncio.shield(task)
 
@@ -226,13 +242,19 @@ class DJMixin:
             self._dj_store = DJStore(DJ_DATA_PATH)
         return self._dj_store
 
-    def dj_task(self, coro):
+    def dj_task(self, coro, *, private_media=False):
         task = asyncio.create_task(coro)
         self.dj_jobs.add(task)
         def ended(t):
             self.dj_jobs.discard(t)
-            if not t.cancelled() and t.exception():
-                log.warning('DJ background task failed: %s', t.exception())
+            if t.cancelled():
+                return
+            error = t.exception()
+            if error is not None:
+                if private_media:
+                    log.warning('stage=media_task_failed reason=%s', type(error).__name__)
+                else:
+                    log.warning('DJ background task failed: %s', error)
         task.add_done_callback(ended)
         return task
 
@@ -615,6 +637,7 @@ class DJMixin:
                 return
             try:
                 source = DiagnosticPCM(info['url'], playback_id=f'radio-prefetch-{uuid.uuid4().hex[:8]}',
+                    private_media=True,
                     before_options='-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -rw_timeout 15000000',
                     options='-vn -loglevel warning')
                 first = await asyncio.wait_for(asyncio.to_thread(source.read), timeout=12)
@@ -645,7 +668,7 @@ class DJMixin:
             finally:
                 if radio.preparing is asyncio.current_task():
                     radio.preparing = None
-        radio.preparing = self.dj_task(run())
+        radio.preparing = self.dj_task(run(), private_media=True)
 
     async def dj_card(self, guild_id, state, info, automatic, reason):
         radio = state.radio

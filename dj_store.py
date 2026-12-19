@@ -6,6 +6,10 @@ import threading
 from pathlib import Path
 
 
+_PULT_NONCE_RETENTION_SECONDS = 24 * 60 * 60
+_PULT_NONCE_LIMIT = 65_536
+
+
 def track_key(info):
     return str(info.get('id') or info.get('webpage_url') or info.get('url') or info['title'])
 
@@ -112,6 +116,44 @@ class DJStore:
                 'ON t.guild=x.guild AND t.key=x.key WHERE t.guild=? AND x.mode=? ORDER BY RANDOM() LIMIT 50',
                 (guild, mode)).fetchall()
             return [json.loads(r[0]) for r in rows + (tagged if include_tags else [])]
+
+    def consume_pult_nonce(self, guild, nonce, ts, now):
+        """Claim a fresh relay nonce once, including across process restarts."""
+        if not -3 <= now - ts <= 20:
+            return False
+        with self.lock, self.db:
+            # Create lazily: ordinary music does not need the relay table.
+            self.db.execute(
+                'CREATE TABLE IF NOT EXISTS pult_nonces('
+                'guild INTEGER NOT NULL, nonce TEXT NOT NULL, expires REAL NOT NULL, '
+                'PRIMARY KEY(guild, nonce))'
+            )
+            self.db.execute('CREATE INDEX IF NOT EXISTS pult_nonces_expiry ON pult_nonces(expires)')
+            self.db.execute(
+                'CREATE TABLE IF NOT EXISTS pult_nonce_usage('
+                'singleton INTEGER PRIMARY KEY CHECK(singleton = 1), '
+                'used INTEGER NOT NULL CHECK(used >= 0))'
+            )
+            # Count existing entries only on first initialization. Every change
+            # to the ledger and its counter commits in the same transaction.
+            self.db.execute(
+                'INSERT INTO pult_nonce_usage SELECT 1, (SELECT COUNT(*) FROM pult_nonces) '
+                'WHERE NOT EXISTS (SELECT 1 FROM pult_nonce_usage WHERE singleton = 1)'
+            )
+            expired = self.db.execute('DELETE FROM pult_nonces WHERE expires < ?', (now,)).rowcount
+            used = self.db.execute('SELECT used FROM pult_nonce_usage WHERE singleton = 1').fetchone()[0]
+            inserted = 0
+            if used - expired < _PULT_NONCE_LIMIT:
+                inserted = self.db.execute(
+                    'INSERT OR IGNORE INTO pult_nonces(guild, nonce, expires) VALUES(?, ?, ?)',
+                    (guild, nonce, ts + _PULT_NONCE_RETENTION_SECONDS),
+                ).rowcount
+            if expired or inserted:
+                self.db.execute(
+                    'UPDATE pult_nonce_usage SET used = used + ? WHERE singleton = 1',
+                    (inserted - expired,),
+                )
+            return inserted == 1
 
     def request(self, guild, message, user, query):
         with self.lock, self.db:
