@@ -164,11 +164,16 @@ class PultMixin:
                 raise ValueError
             guild = _id(os.getenv('PULT_GUILD_ID', '').strip())
             role = _id(os.getenv('PULT_CONSENT_ROLE_ID', '').strip())
-            parts = os.getenv('PULT_VOICE_CHANNEL_IDS', '').split(',')
-            if not 1 <= len(parts) <= _MAX_VOICES:
+            follow = os.getenv('PULT_FOLLOW_MUZON', '0')
+            if follow not in ('0', '1'):
+                raise ValueError
+            raw_voices = os.getenv('PULT_VOICE_CHANNEL_IDS', '').strip()
+            parts = raw_voices.split(',') if raw_voices else []
+            if len(parts) > _MAX_VOICES or (not parts and follow != '1'):
                 raise ValueError
             voices = frozenset(_id(part.strip()) for part in parts)
-            if len(voices) != len(parts) or CHANNEL_ID in voices or role == guild:
+            reserved = {CHANNEL_ID, guild, role}
+            if len(voices) != len(parts) or len(reserved) != 3 or voices & reserved:
                 raise ValueError
         except ValueError:
             log.warning('stage=disabled reason=invalid_scope')
@@ -176,6 +181,8 @@ class PultMixin:
         self._pult_guild = guild
         self._pult_role = role
         self._pult_voices = voices
+        self._pult_follow_muzon = follow == '1'
+        self._pult_follow_since = None
         self._pult_epoch = 0
         self._pult_online = self._pult_ready_once = False
         self._pult_ready_at = math.inf
@@ -220,7 +227,25 @@ class PultMixin:
             return
         if event == 'voice_state_update' and len(args) == 3:
             before, after = (getattr(item.channel, 'id', None) for item in args[1:])
-            if before != after and (before in self._pult_voices or after in self._pult_voices):
+            if before == after:
+                return
+            relevant = before in self._pult_voices or after in self._pult_voices
+            if self._pult_follow_muzon:
+                me = getattr(self.user, 'id', None)
+                if me is None:
+                    me = getattr(guild.me, 'id', None)
+                if me is not None and subject.id == me:
+                    # Invalidate queued or delayed actions from the old room,
+                    # including a move out and back to the same channel.
+                    now = time.time()
+                    previous = self._pult_follow_since
+                    self._pult_follow_since = now if previous is None else max(previous, now)
+                    relevant = True
+                elif not self._pult_voices:
+                    current = getattr(getattr(guild.voice_client, 'channel', None), 'id', None)
+                    relevant = (subject.id == BOT_ID or
+                                current is not None and current in (before, after))
+            if relevant:
                 self._pult_epoch += 1
         elif event in ('guild_role_create', 'guild_role_delete', 'guild_role_update',
                        'guild_channel_create', 'guild_channel_delete', 'guild_channel_update',
@@ -235,8 +260,17 @@ class PultMixin:
         guild = message.guild
         if (relay.guild != self._pult_guild or guild.id != relay.guild
                 or self.get_guild(relay.guild) is not guild or guild.unavailable
-                or guild is self._pult_suspended_guild or relay.voice not in self._pult_voices):
+                or guild is self._pult_suspended_guild):
             return None
+        if (self._pult_voices or not self._pult_follow_muzon) and relay.voice not in self._pult_voices:
+            return None
+        since = self._pult_follow_since
+        if since is not None:
+            # The existing wire timestamp is integral seconds and the relay
+            # allows up to 3 s of clock lead. Do not rely only on when Discord
+            # delivered the message after we re-entered this room.
+            if relay.created < since or relay.ts < math.ceil(since + 3):
+                return None
         text_channel = guild.get_channel(CHANNEL_ID)
         if (text_channel is not message.channel or getattr(text_channel, 'guild', None) is not guild
                 or not self.should_handle_channel(text_channel)):
@@ -251,6 +285,8 @@ class PultMixin:
         voice = guild.voice_client
         if (not isinstance(channel, discord.VoiceChannel) or voice is None or not voice.is_connected()
                 or getattr(voice.channel, 'id', None) != relay.voice or voice.channel.guild is not guild):
+            return None
+        if self._pult_follow_muzon and not isinstance(voice.channel, discord.VoiceChannel):
             return None
         states = channel.voice_states
         me = guild.me
